@@ -153,7 +153,7 @@ class BubbleService : Service() {
         }
 
         val topBar = LinearLayout(this).apply {
-            orientation = HORIZONTAL
+            orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
         }
         topBar.addView(TextView(this).apply {
