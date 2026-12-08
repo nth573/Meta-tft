@@ -56,7 +56,7 @@ object MetaTftRepository {
         pool.execute {
             try {
                 val base = resolveApiBase(appCtx)
-                val url = "$base/tft-comps-api/comp_details?comp=${comp.id}&queue=${AppPrefs.getQueue(appCtx)}"
+                val url = "$base/tft-comps-api/comp_details?comp=${comp.id}&queue=${AppPrefs.getQueue(appCtx)}${rankQuery(appCtx)}"
                 val jsonStr = cachedFetch(appCtx, url, "comp_detail_${comp.id}.json", CACHE_TTL_MS, false)
                 val detailed = mergeCompDetails(comp, JSONObject(jsonStr))
                 main.post { onResult(Result.success(detailed)) }
@@ -123,6 +123,11 @@ object MetaTftRepository {
         lastSnapshot = null
     }
 
+    private fun rankQuery(context: Context): String {
+        val r = AppPrefs.getRank(context)
+        return if (r == "ALL" || r.isBlank()) "" else "&rank=$r"
+    }
+
     private fun resolveApiBase(context: Context): String {
         val custom = AppPrefs.getCustomApiBase(context)
         return if (custom.isNotBlank()) custom.trimEnd('/') else DEFAULT_BASE
@@ -131,12 +136,13 @@ object MetaTftRepository {
     private fun loadBlocking(context: Context, force: Boolean): MetaSnapshot {
         val queue = AppPrefs.getQueue(context)
         val base = resolveApiBase(context)
-        val path = "/tft-comps-api/comps_data?queue=$queue"
+        val rParam = rankQuery(context)
+        val path = "/tft-comps-api/comps_data?queue=$queue&days=3$rParam"
         val rawJson = try {
-            cachedFetch(context, "$base$path", "metatft_comps_v2_$queue.json", CACHE_TTL_MS, force)
+            cachedFetch(context, "$base$path", "metatft_comps_v3_${queue}_${AppPrefs.getRank(context)}.json", CACHE_TTL_MS, force)
         } catch (e: Exception) {
             if (base == DEFAULT_BASE) {
-                cachedFetch(context, "$FALLBACK_BASE$path", "metatft_comps_v2_$queue.json", CACHE_TTL_MS, force)
+                cachedFetch(context, "$FALLBACK_BASE$path", "metatft_comps_v3_${queue}_${AppPrefs.getRank(context)}.json", CACHE_TTL_MS, force)
             } else {
                 throw e
             }
@@ -301,10 +307,9 @@ object MetaTftRepository {
         )
         for (url in candidates) {
             try {
-                val cacheName = "lookup_v2_set${setNum}_${lang}_${url.hashCode()}.json"
+                val cacheName = "lookup_v3_set${setNum}_${lang}_${url.hashCode()}.json"
                 val json = cachedFetch(context, url, cacheName, LOOKUP_TTL_MS, force)
                 parseLookups(JSONObject(json), setNum)
-                if (championsMap.isNotEmpty() && itemsMap.isNotEmpty()) return
             } catch (_: Exception) {
             }
         }
@@ -326,11 +331,16 @@ object MetaTftRepository {
                 val u = arr.optJSONObject(i) ?: continue
                 val api = u.optString("apiName").ifBlank { u.optString("character_id") }
                 if (api.isNotBlank()) {
+                    val rawCost = u.optInt("cost", u.optInt("tier", 0)).let { if (it in 1..10) it else 1 }
+                    val existing = champsNorm[normKey(api)]
+                    val finalCost = if (rawCost > 1) rawCost else (existing?.cost ?: 1)
+                    val finalName = u.optString("name").ifBlank { existing?.name ?: prettifyApiName(api) }
+                    val finalIcon = normalizeIconUrl(u.optString("icon").ifBlank { u.optString("tileIcon") }).ifBlank { existing?.iconUrl ?: "" }
                     val entry = LookupEntry(
                         apiName = api,
-                        name = u.optString("name").ifBlank { prettifyApiName(api) },
-                        cost = u.optInt("cost", 1).coerceAtLeast(1),
-                        iconUrl = normalizeIconUrl(u.optString("icon").ifBlank { u.optString("tileIcon") })
+                        name = finalName,
+                        cost = finalCost,
+                        iconUrl = finalIcon
                     )
                     champs[api] = entry
                     champsNorm[normKey(api)] = entry
@@ -441,7 +451,8 @@ object MetaTftRepository {
     private fun parseCompsRoot(root: JSONObject, patch: String, setNum: Int): List<Comp> {
         val out = ArrayList<Comp>()
         val resultsObj = root.optJSONObject("results")
-        val clusterStats = resultsObj?.optJSONObject("cluster_stats") ?: root.optJSONObject("cluster_stats")
+        val statsMap = buildClusterStatsMap(root, resultsObj)
+        val totalGamesAll = statsMap.values.sumOf { sumPlaces(it.optJSONArray("places") ?: it.optJSONArray("place_counts")) }.coerceAtLeast(1.0)
         val clusterDetails = findClusterDetails(root)
 
         if (clusterDetails != null) {
@@ -449,8 +460,8 @@ object MetaTftRepository {
             while (keys.hasNext()) {
                 val id = keys.next()
                 val row = clusterDetails.optJSONObject(id) ?: continue
-                val statRow = clusterStats?.optJSONObject(id)
-                parseClusterComp(id, row, statRow, patch, setNum)?.let { out.add(it) }
+                val statRow = statsMap[id]
+                parseClusterComp(id, row, statRow, totalGamesAll, patch, setNum)?.let { out.add(it) }
             }
         }
         if (out.isEmpty()) {
@@ -462,7 +473,7 @@ object MetaTftRepository {
                 for (i in 0 until arr.length()) {
                     val row = arr.optJSONObject(i) ?: continue
                     val id = row.optString("cluster_id", row.optString("id", i.toString()))
-                    parseClusterComp(id, row, null, patch, setNum)?.let { out.add(it) }
+                    parseClusterComp(id, row, statsMap[id], totalGamesAll, patch, setNum)?.let { out.add(it) }
                 }
             }
         }
@@ -486,10 +497,52 @@ object MetaTftRepository {
         }.sortedWith(compareBy<Comp> { tierRank(it.tier) }.thenBy { it.avgPlace })
     }
 
+    private fun sumPlaces(places: JSONArray?): Double {
+        if (places == null) return 0.0
+        var sum = 0.0
+        for (i in 0 until places.length()) sum += places.optDouble(i, 0.0)
+        return sum
+    }
+
+    private fun buildClusterStatsMap(root: JSONObject, resultsObj: JSONObject?): Map<String, JSONObject> {
+        val map = HashMap<String, JSONObject>()
+        val containers = listOfNotNull(resultsObj, root)
+        for (container in containers) {
+            val keys = container.keys()
+            while (keys.hasNext()) {
+                val k = keys.next()
+                if (k == "cluster_details") continue
+                val obj = container.optJSONObject(k)
+                if (obj != null) {
+                    val subKeys = obj.keys()
+                    while (subKeys.hasNext()) {
+                        val id = subKeys.next()
+                        val entry = obj.optJSONObject(id) ?: continue
+                        if (entry.has("places") || entry.has("place_counts") || entry.has("avg") || entry.has("avg_place") || entry.has("count")) {
+                            map.putIfAbsent(id, entry)
+                        }
+                    }
+                }
+                val arr = container.optJSONArray(k)
+                if (arr != null) {
+                    for (i in 0 until arr.length()) {
+                        val entry = arr.optJSONObject(i) ?: continue
+                        val id = entry.optString("cluster_id").ifBlank { entry.optString("cluster").ifBlank { entry.optString("id") } }
+                        if (id.isNotBlank() && (entry.has("places") || entry.has("avg") || entry.has("count"))) {
+                            map.putIfAbsent(id, entry)
+                        }
+                    }
+                }
+            }
+        }
+        return map
+    }
+
     private fun parseClusterComp(
         id: String,
         row: JSONObject,
         statRow: JSONObject?,
+        totalGamesAll: Double,
         patch: String,
         setNum: Int
     ): Comp? {
@@ -604,7 +657,7 @@ object MetaTftRepository {
             statsSrc,
             row,
             listOf("pick", "pick_rate", "pickRate"),
-            if (totalGames > 0) (totalGames / 100000.0).coerceAtLeast(0.1) else 0.5
+            if (totalGames > 0 && totalGamesAll > 1.0) (totalGames / totalGamesAll) * 8.0 else 0.5
         )
 
         val explicitTier = statsSrc.optString("tier").ifBlank { row.optString("tier") }.uppercase(Locale.US)
@@ -669,6 +722,22 @@ object MetaTftRepository {
                     if (raw.has("row") && raw.has("col")) {
                         return Pair(raw.optInt("row"), raw.optInt("col"))
                     }
+                    // Frequency map {"0": 100, "27": 850, ...}
+                    var bestCell = -1
+                    var bestWeight = -1.0
+                    val cellKeys = raw.keys()
+                    while (cellKeys.hasNext()) {
+                        val ck = cellKeys.next()
+                        val cIdx = ck.toIntOrNull() ?: continue
+                        if (cIdx in 0..27) {
+                            val w = raw.optDouble(ck, 0.0)
+                            if (w > bestWeight) {
+                                bestWeight = w
+                                bestCell = cIdx
+                            }
+                        }
+                    }
+                    if (bestCell in 0..27) return Pair(bestCell / 7, bestCell % 7)
                 }
                 is Number -> {
                     val cell = raw.toInt()
@@ -806,6 +875,7 @@ object MetaTftRepository {
 
     private fun normKey(raw: String): String =
         raw.replace(Regex("^(DA_|TFT\\d+_|Set\\d+_)"), "")
+            .replace(Regex("^\\d+_"), "")
             .replace("Item_", "")
             .replace("Augment_", "")
             .replace(Regex("(?<=[A-Za-z])\\d+$"), "")
@@ -814,10 +884,12 @@ object MetaTftRepository {
 
     private fun prettifyApiName(raw: String): String =
         raw.replace(Regex("^(DA_|TFT\\d+_|Set\\d+_)"), "")
+            .replace(Regex("^\\d+_"), "")
             .replace("Item_", "")
             .replace("Augment_", "")
             .replace(Regex("(?<=[A-Za-z])\\d+(?=_|$)"), "")
             .replace("_", " ")
+            .replace(Regex("^\\d+\\s+"), "")
             .trim()
 
     private fun cachedFetch(

@@ -8,6 +8,7 @@ object AppPrefs {
     private const val KEY_LANG = "lang"
     private const val KEY_SET = "set_override"
     private const val KEY_QUEUE = "queue"
+    private const val KEY_RANK = "rank"
     private const val KEY_CUSTOM_BASE = "custom_api_base"
     private const val KEY_PINNED_IDS = "pinned_comp_ids"
 
@@ -22,6 +23,9 @@ object AppPrefs {
 
     fun getQueue(context: Context): String = prefs(context).getString(KEY_QUEUE, "1100") ?: "1100"
     fun setQueue(context: Context, queue: String) = prefs(context).edit().putString(KEY_QUEUE, queue).apply()
+
+    fun getRank(context: Context): String = prefs(context).getString(KEY_RANK, "PLATINUM") ?: "PLATINUM"
+    fun setRank(context: Context, rank: String) = prefs(context).edit().putString(KEY_RANK, rank).apply()
 
     fun getCustomApiBase(context: Context): String = prefs(context).getString(KEY_CUSTOM_BASE, "") ?: ""
     fun setCustomApiBase(context: Context, url: String) = prefs(context).edit().putString(KEY_CUSTOM_BASE, url.trim()).apply()

@@ -94,6 +94,33 @@ class SettingsActivity : Activity() {
         body.addView(queueRow)
         body.addSpacer(heightDp = 16)
 
+        // Rank filter
+        body.addView(label("Lọc dữ liệu theo Rank (giống MetaTFT web)"))
+        val ranks = listOf(
+            "ALL" to "Tất cả",
+            "GOLD" to "Vàng+",
+            "PLATINUM" to "Bạch Kim+",
+            "EMERALD" to "Lục Bảo+",
+            "DIAMOND" to "Kim Cương+",
+            "MASTER" to "Cao Thủ+"
+        )
+        val rankScroll = android.widget.HorizontalScrollView(this).apply { isHorizontalScrollBarEnabled = false }
+        val rankRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        val curRank = AppPrefs.getRank(this)
+        for ((rKey, rLabel) in ranks) {
+            val btn = optionChip(rLabel, curRank == rKey)
+            btn.setOnClickListener {
+                AppPrefs.setRank(this, rKey)
+                MetaTftRepository.clearCache(this)
+                recreate()
+            }
+            rankRow.addView(btn)
+            rankRow.addSpacer(widthDp = 6)
+        }
+        rankScroll.addView(rankRow)
+        body.addView(rankScroll)
+        body.addSpacer(heightDp = 16)
+
         // Custom API Base
         body.addView(label("Custom API Base / Proxy (tùy chọn, để trống nếu dùng mặc định api-hc.metatft.com)"))
         val apiInput = EditText(this).apply {

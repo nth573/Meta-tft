@@ -208,7 +208,7 @@ class MetaCompsActivity : Activity() {
         MetaTftRepository.loadAll(this, force) { result ->
             result.onSuccess { snap ->
                 allComps = snap.comps
-                patchBadge.text = "MetaTFT • ${snap.patch} • Set ${snap.setNumber} (${snap.comps.size} đội hình)"
+                patchBadge.text = "MetaTFT (${AppPrefs.getRank(this)}) • ${snap.patch} • ${snap.comps.size} đội hình"
                 statusText.visibility = View.GONE
                 renderComps()
             }.onFailure { err ->
