@@ -142,20 +142,16 @@ object MetaTftRepository {
             if (f.name.startsWith("metatft_comps_")) {
                 val raw = f.readText()
                 val root = JSONObject(raw)
-                sb.append("COMPS_FILE=").append(f.name).append("
-")
-                sb.append("TOP_KEYS=").append(root.keys().asSequence().toList()).append("
-")
+                sb.appendLine("COMPS_FILE=" + f.name)
+                sb.appendLine("TOP_KEYS=" + root.keys().asSequence().toList())
                 root.optJSONObject("results")?.let { res ->
-                    sb.append("RESULTS_KEYS=").append(res.keys().asSequence().toList()).append("
-")
+                    sb.appendLine("RESULTS_KEYS=" + res.keys().asSequence().toList())
                     res.keys().forEach { k ->
                         val sub = res.optJSONObject(k)
                         if (sub != null) {
                             val firstKey = sub.keys().asSequence().firstOrNull()
                             val sample = if (firstKey != null) sub.opt(firstKey)?.toString()?.take(300) else ""
-                            sb.append("results.").append(k).append("[").append(firstKey).append("]=").append(sample).append("
-")
+                            sb.appendLine("results." + k + "[" + firstKey + "]=" + sample)
                         }
                     }
                 }
@@ -164,10 +160,8 @@ object MetaTftRepository {
         }
         for (f in files) {
             if (f.name.startsWith("comp_detail_")) {
-                sb.append("DETAIL_FILE=").append(f.name).append("
-")
-                sb.append(f.readText().take(800)).append("
-")
+                sb.appendLine("DETAIL_FILE=" + f.name)
+                sb.appendLine(f.readText().take(800))
                 break
             }
         }
