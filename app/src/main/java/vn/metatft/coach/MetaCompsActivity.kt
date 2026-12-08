@@ -93,6 +93,8 @@ class MetaCompsActivity : Activity() {
         // Search bar
         searchInput = EditText(this).apply {
             hint = "Tìm đội hình, tướng, tộc/hệ..."
+            isSingleLine = true
+            imeOptions = android.view.inputmethod.EditorInfo.IME_ACTION_SEARCH
             setHintTextColor(Palette.textDim)
             setTextColor(Palette.text)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
@@ -225,11 +227,11 @@ class MetaCompsActivity : Activity() {
                 "PINNED" -> pinnedIds.contains(comp.id)
                 else -> comp.tier.equals(selectedTier, ignoreCase = true)
             }
-            val q = searchQuery.lowercase()
+            val q = foldText(searchQuery)
             val searchOk = q.isBlank() ||
-                comp.name.lowercase().contains(q) ||
-                comp.units.any { it.name.lowercase().contains(q) } ||
-                comp.traits.any { it.name.lowercase().contains(q) }
+                foldText(comp.name).contains(q) ||
+                comp.units.any { foldText(it.name).contains(q) || foldText(it.apiName).contains(q) } ||
+                comp.traits.any { foldText(it.name).contains(q) }
             tierOk && searchOk
         }
 
@@ -282,6 +284,15 @@ class MetaCompsActivity : Activity() {
         val svc = Intent(this, BubbleService::class.java)
         startForegroundService(svc)
         Toast.makeText(this, "Đã bật bong bóng MetaTFT", Toast.LENGTH_SHORT).show()
+    }
+
+    private fun foldText(input: String): String {
+        val norm = java.text.Normalizer.normalize(input, java.text.Normalizer.Form.NFD)
+        return norm.replace(Regex("\\p{InCombiningDiacriticalMarks}+"), "")
+            .replace("đ", "d")
+            .replace("Đ", "D")
+            .lowercase()
+            .trim()
     }
 
     private fun buildBottomBar(activeTab: String): LinearLayout {
