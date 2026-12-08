@@ -15,7 +15,7 @@ import java.util.concurrent.Executors
 import java.util.zip.GZIPInputStream
 
 object MetaTftRepository {
-    private const val CACHE_TTL_MS = 30 * 60 * 1000L // Tự động làm mới mỗi 30 phút
+    private const val CACHE_TTL_MS = 30 * 60 * 1000L
     private const val LOOKUP_TTL_MS = 6 * 60 * 60 * 1000L
     private const val DEFAULT_BASE = "https://api-hc.metatft.com"
     private const val FALLBACK_BASE = "https://api.metatft.com"
@@ -25,20 +25,16 @@ object MetaTftRepository {
     private val pool = Executors.newSingleThreadExecutor()
     private val main = Handler(Looper.getMainLooper())
 
-    @Volatile
-    private var championsMap: Map<String, LookupEntry> = emptyMap()
+    @Volatile private var championsMap: Map<String, LookupEntry> = emptyMap()
+    @Volatile private var championsNormMap: Map<String, LookupEntry> = emptyMap()
+    @Volatile private var itemsMap: Map<String, LookupEntry> = emptyMap()
+    @Volatile private var itemsNormMap: Map<String, LookupEntry> = emptyMap()
+    @Volatile private var traitsMap: Map<String, LookupEntry> = emptyMap()
+    @Volatile private var traitsNormMap: Map<String, LookupEntry> = emptyMap()
+    @Volatile private var augmentsMap: Map<String, LookupEntry> = emptyMap()
+    @Volatile private var augmentsNormMap: Map<String, LookupEntry> = emptyMap()
 
-    @Volatile
-    private var itemsMap: Map<String, LookupEntry> = emptyMap()
-
-    @Volatile
-    private var traitsMap: Map<String, LookupEntry> = emptyMap()
-
-    @Volatile
-    private var augmentsMap: Map<String, LookupEntry> = emptyMap()
-
-    @Volatile
-    private var lastSnapshot: MetaSnapshot? = null
+    @Volatile private var lastSnapshot: MetaSnapshot? = null
 
     fun currentSnapshot(): MetaSnapshot? = lastSnapshot
 
@@ -55,11 +51,7 @@ object MetaTftRepository {
         }
     }
 
-    fun loadCompDetail(
-        context: Context,
-        comp: Comp,
-        onResult: (Result<Comp>) -> Unit
-    ) {
+    fun loadCompDetail(context: Context, comp: Comp, onResult: (Result<Comp>) -> Unit) {
         val appCtx = context.applicationContext
         pool.execute {
             try {
@@ -74,44 +66,60 @@ object MetaTftRepository {
         }
     }
 
+    private fun lookupChampion(apiName: String): LookupEntry? =
+        championsMap[apiName] ?: championsNormMap[normKey(apiName)]
+
+    private fun lookupItem(apiName: String): LookupEntry? =
+        itemsMap[apiName] ?: itemsNormMap[normKey(apiName)]
+
+    private fun lookupTrait(apiName: String): LookupEntry? =
+        traitsMap[apiName] ?: traitsNormMap[normKey(apiName)]
+
+    private fun lookupAugment(apiName: String): LookupEntry? =
+        augmentsMap[apiName] ?: augmentsNormMap[normKey(apiName)]
+
     fun championIconUrl(apiName: String): String {
-        championsMap[apiName]?.iconUrl?.takeIf { it.isNotBlank() }?.let { return it }
+        lookupChampion(apiName)?.iconUrl?.takeIf { it.isNotBlank() }?.let { return it }
         val clean = apiName.lowercase(Locale.US).replace("'", "").replace(" ", "")
         return "$CDN_BASE/champions/$clean.png"
     }
 
     fun itemIconUrl(apiName: String): String {
-        itemsMap[apiName]?.iconUrl?.takeIf { it.isNotBlank() }?.let { return it }
+        lookupItem(apiName)?.iconUrl?.takeIf { it.isNotBlank() }?.let { return it }
         val clean = apiName.lowercase(Locale.US).replace("'", "").replace(" ", "")
         return "$CDN_BASE/items/$clean.png"
     }
 
     fun augmentIconUrl(apiName: String): String {
-        augmentsMap[apiName]?.iconUrl?.takeIf { it.isNotBlank() }?.let { return it }
+        lookupAugment(apiName)?.iconUrl?.takeIf { it.isNotBlank() }?.let { return it }
         val clean = apiName.lowercase(Locale.US).replace("'", "").replace(" ", "")
         return "$CDN_BASE/augments/$clean.png"
     }
 
     fun championDisplayName(apiName: String): String =
-        championsMap[apiName]?.name ?: prettifyApiName(apiName)
+        lookupChampion(apiName)?.name ?: prettifyApiName(apiName)
 
     fun itemDisplayName(apiName: String): String =
-        itemsMap[apiName]?.name ?: prettifyApiName(apiName)
+        lookupItem(apiName)?.name ?: prettifyApiName(apiName)
 
     fun traitDisplayName(apiName: String): String =
-        traitsMap[apiName]?.name ?: prettifyApiName(apiName)
+        lookupTrait(apiName)?.name ?: prettifyApiName(apiName)
 
     fun augmentDisplayName(apiName: String): String =
-        augmentsMap[apiName]?.name ?: prettifyApiName(apiName)
+        lookupAugment(apiName)?.name ?: prettifyApiName(apiName)
 
     fun clearCache(context: Context) {
         context.cacheDir.listFiles()?.forEach { file ->
             if (file.name.endsWith(".json")) file.delete()
         }
         championsMap = emptyMap()
+        championsNormMap = emptyMap()
         itemsMap = emptyMap()
+        itemsNormMap = emptyMap()
         traitsMap = emptyMap()
+        traitsNormMap = emptyMap()
         augmentsMap = emptyMap()
+        augmentsNormMap = emptyMap()
         lastSnapshot = null
     }
 
@@ -125,10 +133,10 @@ object MetaTftRepository {
         val base = resolveApiBase(context)
         val path = "/tft-comps-api/comps_data?queue=$queue"
         val rawJson = try {
-            cachedFetch(context, "$base$path", "metatft_comps_$queue.json", CACHE_TTL_MS, force)
+            cachedFetch(context, "$base$path", "metatft_comps_v2_$queue.json", CACHE_TTL_MS, force)
         } catch (e: Exception) {
             if (base == DEFAULT_BASE) {
-                cachedFetch(context, "$FALLBACK_BASE$path", "metatft_comps_$queue.json", CACHE_TTL_MS, force)
+                cachedFetch(context, "$FALLBACK_BASE$path", "metatft_comps_v2_$queue.json", CACHE_TTL_MS, force)
             } else {
                 throw e
             }
@@ -139,14 +147,15 @@ object MetaTftRepository {
         ensureLookups(context, detectedSet, force)
 
         val patch = root.optString("patch").ifBlank {
-            root.optJSONObject("meta")?.optString("patch") ?: "Set $detectedSet"
+            root.optJSONObject("meta")?.optString("patch")
+                ?: root.optJSONObject("results")?.optString("patch")
+                ?: "Set $detectedSet"
         }
 
         val comps = parseCompsRoot(root, patch, detectedSet)
         if (comps.isEmpty()) {
             val topKeys = root.keys().asSequence().toList().joinToString(", ")
-            val resKeys = root.optJSONObject("results")?.keys()?.asSequence()?.toList()?.take(8)?.joinToString(", ") ?: "none"
-            throw IllegalStateException("Không parse được dữ liệu (top=[$topKeys], results=[$resKeys])")
+            throw IllegalStateException("Không parse được dữ liệu (top=[$topKeys])")
         }
 
         val augments = loadAugmentsBlocking(context, queue, base, force)
@@ -163,62 +172,112 @@ object MetaTftRepository {
     private fun loadAugmentsBlocking(context: Context, queue: String, base: String, force: Boolean): List<AugmentStat> {
         val endpoints = listOf(
             "$base/tft-comps-api/augments_data?queue=$queue",
-            "$base/tft-comps-api/augment_stats?queue=$queue"
+            "$base/tft-comps-api/augment_stats?queue=$queue",
+            "$base/tft-comps-api/augments?queue=$queue"
         )
         for (url in endpoints) {
             try {
-                val raw = cachedFetch(context, url, "metatft_augments_$queue.json", CACHE_TTL_MS, force)
-                val parsed = parseAugments(JSONObject(raw))
-                if (parsed.isNotEmpty()) return parsed
+                val raw = cachedFetch(context, url, "metatft_augments_v2_${queue}_${url.hashCode()}.json", CACHE_TTL_MS, force)
+                val trimmed = raw.trim()
+                val parsed = if (trimmed.startsWith("[")) {
+                    parseAugmentsArray(JSONArray(trimmed))
+                } else {
+                    parseAugmentsObject(JSONObject(trimmed))
+                }
+                if (parsed.isNotEmpty()) return assignAugmentTiers(parsed)
             } catch (_: Exception) {
             }
+        }
+
+        // Fallback to lookup augments if stats endpoint is unavailable
+        if (augmentsMap.isNotEmpty()) {
+            return augmentsMap.values.distinctBy { it.name }.map { entry ->
+                AugmentStat(
+                    apiName = entry.apiName,
+                    name = entry.name,
+                    tier = "A",
+                    avgPlace = 4.30,
+                    winRate = 12.5,
+                    pickRate = 1.0,
+                    iconUrl = entry.iconUrl
+                )
+            }.sortedBy { it.name }
         }
         return emptyList()
     }
 
-    private fun parseAugments(root: JSONObject): List<AugmentStat> {
+    private fun parseAugmentsObject(root: JSONObject): List<AugmentStat> {
+        val arr = root.optJSONArray("results") ?: root.optJSONArray("data") ?: root.optJSONArray("augments")
+        if (arr != null) return parseAugmentsArray(arr)
+
         val out = ArrayList<AugmentStat>()
-        val results = root.optJSONObject("results") ?: root
+        val results = root.optJSONObject("results") ?: root.optJSONObject("data") ?: root
         val keys = results.keys()
         while (keys.hasNext()) {
             val api = keys.next()
             val obj = results.optJSONObject(api) ?: continue
-            val places = obj.optJSONArray("places")
-            var total = 0.0
-            var sum = 0.0
-            var wins = 0.0
-            if (places != null && places.length() == 8) {
-                for (i in 0 until 8) {
-                    val c = places.optDouble(i, 0.0)
-                    total += c
-                    sum += c * (i + 1)
-                    if (i == 0) wins += c
-                }
+            parseSingleAugment(api, obj)?.let { out.add(it) }
+        }
+        return out
+    }
+
+    private fun parseAugmentsArray(arr: JSONArray): List<AugmentStat> {
+        val out = ArrayList<AugmentStat>()
+        for (i in 0 until arr.length()) {
+            val obj = arr.optJSONObject(i) ?: continue
+            val api = obj.optString("augment").ifBlank {
+                obj.optString("apiName").ifBlank { obj.optString("name") }
             }
-            val avg = if (total > 0) sum / total else obj.optDouble("avg", 4.5)
-            val win = if (total > 0) (wins / total) * 100.0 else obj.optDouble("win", 12.0)
-            val pick = obj.optDouble("pick", if (total > 0) total / 10000.0 else 0.5)
-            val tier = obj.optString("tier").ifBlank {
+            if (api.isNotBlank()) {
+                parseSingleAugment(api, obj)?.let { out.add(it) }
+            }
+        }
+        return out
+    }
+
+    private fun parseSingleAugment(api: String, obj: JSONObject): AugmentStat? {
+        val places = obj.optJSONArray("places") ?: obj.optJSONArray("place_counts")
+        var total = 0.0
+        var sum = 0.0
+        var wins = 0.0
+        if (places != null && places.length() == 8) {
+            for (i in 0 until 8) {
+                val c = places.optDouble(i, 0.0)
+                total += c
+                sum += c * (i + 1)
+                if (i == 0) wins += c
+            }
+        }
+        val avg = if (total > 0) sum / total else obj.optDouble("avg", obj.optDouble("avg_place", Double.NaN))
+        if (avg.isNaN()) return null
+        val win = if (total > 0) (wins / total) * 100.0 else obj.optDouble("win", obj.optDouble("win_rate", 12.0))
+        val pick = obj.optDouble("pick", if (total > 0) total / 10000.0 else 0.5)
+        return AugmentStat(
+            apiName = api,
+            name = augmentDisplayName(api),
+            tier = obj.optString("tier").uppercase(Locale.US),
+            avgPlace = avg,
+            winRate = win,
+            pickRate = pick,
+            iconUrl = augmentIconUrl(api)
+        )
+    }
+
+    private fun assignAugmentTiers(list: List<AugmentStat>): List<AugmentStat> {
+        val sorted = list.sortedBy { it.avgPlace }
+        val n = sorted.size.coerceAtLeast(1)
+        return sorted.mapIndexed { idx, a ->
+            val tier = if (a.tier in listOf("S", "A", "B", "C", "D")) a.tier else {
+                val pct = idx.toDouble() / n
                 when {
-                    avg <= 4.10 -> "S"
-                    avg <= 4.35 -> "A"
-                    avg <= 4.60 -> "B"
+                    pct < 0.15 -> "S"
+                    pct < 0.45 -> "A"
+                    pct < 0.80 -> "B"
                     else -> "C"
                 }
             }
-            out.add(
-                AugmentStat(
-                    apiName = api,
-                    name = augmentDisplayName(api),
-                    tier = tier.uppercase(Locale.US),
-                    avgPlace = avg,
-                    winRate = win,
-                    pickRate = pick,
-                    iconUrl = augmentIconUrl(api)
-                )
-            )
+            a.copy(tier = tier)
         }
-        return out.sortedBy { it.avgPlace }
     }
 
     private fun detectSetNumber(context: Context, root: JSONObject): Int {
@@ -226,10 +285,8 @@ object MetaTftRepository {
         if (override > 0) return override
 
         val raw = root.toString()
-        val match = Regex("TFT(\\d{2})_").find(raw)
-        if (match != null) {
-            match.groupValues[1].toIntOrNull()?.let { return it }
-        }
+        Regex("TFT(\\d{2})_").find(raw)?.groupValues?.get(1)?.toIntOrNull()?.let { return it }
+        Regex("DA_[A-Za-z]+(\\d{2})").find(raw)?.groupValues?.get(1)?.toIntOrNull()?.let { return it }
         return 19
     }
 
@@ -244,33 +301,71 @@ object MetaTftRepository {
         )
         for (url in candidates) {
             try {
-                val cacheName = "lookup_set${setNum}_${lang}_${url.hashCode()}.json"
+                val cacheName = "lookup_v2_set${setNum}_${lang}_${url.hashCode()}.json"
                 val json = cachedFetch(context, url, cacheName, LOOKUP_TTL_MS, force)
-                parseLookups(JSONObject(json))
-                if (championsMap.isNotEmpty()) return
+                parseLookups(JSONObject(json), setNum)
+                if (championsMap.isNotEmpty() && itemsMap.isNotEmpty()) return
             } catch (_: Exception) {
             }
         }
     }
 
-    private fun parseLookups(obj: JSONObject) {
-        val champs = HashMap<String, LookupEntry>()
-        val items = HashMap<String, LookupEntry>()
-        val traits = HashMap<String, LookupEntry>()
-        val augs = HashMap<String, LookupEntry>()
+    private fun parseLookups(obj: JSONObject, setNum: Int) {
+        val champs = HashMap<String, LookupEntry>(championsMap)
+        val champsNorm = HashMap<String, LookupEntry>(championsNormMap)
+        val items = HashMap<String, LookupEntry>(itemsMap)
+        val itemsNorm = HashMap<String, LookupEntry>(itemsNormMap)
+        val traits = HashMap<String, LookupEntry>(traitsMap)
+        val traitsNorm = HashMap<String, LookupEntry>(traitsNormMap)
+        val augs = HashMap<String, LookupEntry>(augmentsMap)
+        val augsNorm = HashMap<String, LookupEntry>(augmentsNormMap)
 
-        obj.optJSONArray("units")?.let { arr ->
+        fun addUnits(arr: JSONArray?) {
+            if (arr == null) return
             for (i in 0 until arr.length()) {
                 val u = arr.optJSONObject(i) ?: continue
-                val api = u.optString("apiName")
+                val api = u.optString("apiName").ifBlank { u.optString("character_id") }
                 if (api.isNotBlank()) {
-                    champs[api] = LookupEntry(
+                    val entry = LookupEntry(
                         apiName = api,
-                        name = u.optString("name", prettifyApiName(api)),
-                        cost = u.optInt("cost", 1),
-                        iconUrl = normalizeIconUrl(u.optString("icon"))
+                        name = u.optString("name").ifBlank { prettifyApiName(api) },
+                        cost = u.optInt("cost", 1).coerceAtLeast(1),
+                        iconUrl = normalizeIconUrl(u.optString("icon").ifBlank { u.optString("tileIcon") })
                     )
+                    champs[api] = entry
+                    champsNorm[normKey(api)] = entry
                 }
+            }
+        }
+
+        fun addTraits(arr: JSONArray?) {
+            if (arr == null) return
+            for (i in 0 until arr.length()) {
+                val tObj = arr.optJSONObject(i) ?: continue
+                val api = tObj.optString("apiName")
+                if (api.isNotBlank()) {
+                    val entry = LookupEntry(
+                        apiName = api,
+                        name = tObj.optString("name").ifBlank { prettifyApiName(api) },
+                        iconUrl = normalizeIconUrl(tObj.optString("icon"))
+                    )
+                    traits[api] = entry
+                    traitsNorm[normKey(api)] = entry
+                }
+            }
+        }
+
+        // MetaTFT lookup format
+        addUnits(obj.optJSONArray("units") ?: obj.optJSONArray("champions"))
+        addTraits(obj.optJSONArray("traits"))
+
+        // CommunityDragon sets format
+        obj.optJSONObject("sets")?.let { setsObj ->
+            val setObj = setsObj.optJSONObject(setNum.toString())
+                ?: setsObj.keys().asSequence().mapNotNull { setsObj.optJSONObject(it) }.lastOrNull()
+            if (setObj != null) {
+                addUnits(setObj.optJSONArray("champions"))
+                addTraits(setObj.optJSONArray("traits"))
             }
         }
 
@@ -279,25 +374,13 @@ object MetaTftRepository {
                 val itObj = arr.optJSONObject(i) ?: continue
                 val api = itObj.optString("apiName")
                 if (api.isNotBlank()) {
-                    items[api] = LookupEntry(
+                    val entry = LookupEntry(
                         apiName = api,
-                        name = itObj.optString("name", prettifyApiName(api)),
+                        name = itObj.optString("name").ifBlank { prettifyApiName(api) },
                         iconUrl = normalizeIconUrl(itObj.optString("icon"))
                     )
-                }
-            }
-        }
-
-        obj.optJSONArray("traits")?.let { arr ->
-            for (i in 0 until arr.length()) {
-                val tObj = arr.optJSONObject(i) ?: continue
-                val api = tObj.optString("apiName")
-                if (api.isNotBlank()) {
-                    traits[api] = LookupEntry(
-                        apiName = api,
-                        name = tObj.optString("name", prettifyApiName(api)),
-                        iconUrl = normalizeIconUrl(tObj.optString("icon"))
-                    )
+                    items[api] = entry
+                    itemsNorm[normKey(api)] = entry
                 }
             }
         }
@@ -307,19 +390,25 @@ object MetaTftRepository {
                 val aObj = arr.optJSONObject(i) ?: continue
                 val api = aObj.optString("apiName")
                 if (api.isNotBlank()) {
-                    augs[api] = LookupEntry(
+                    val entry = LookupEntry(
                         apiName = api,
-                        name = aObj.optString("name", prettifyApiName(api)),
+                        name = aObj.optString("name").ifBlank { prettifyApiName(api) },
                         iconUrl = normalizeIconUrl(aObj.optString("icon"))
                     )
+                    augs[api] = entry
+                    augsNorm[normKey(api)] = entry
                 }
             }
         }
 
-        if (champs.isNotEmpty()) championsMap = champs
-        if (items.isNotEmpty()) itemsMap = items
-        if (traits.isNotEmpty()) traitsMap = traits
-        if (augs.isNotEmpty()) augmentsMap = augs
+        championsMap = champs
+        championsNormMap = champsNorm
+        itemsMap = items
+        itemsNormMap = itemsNorm
+        traitsMap = traits
+        traitsNormMap = traitsNorm
+        augmentsMap = augs
+        augmentsNormMap = augsNorm
     }
 
     private fun normalizeIconUrl(raw: String): String {
@@ -351,6 +440,8 @@ object MetaTftRepository {
 
     private fun parseCompsRoot(root: JSONObject, patch: String, setNum: Int): List<Comp> {
         val out = ArrayList<Comp>()
+        val resultsObj = root.optJSONObject("results")
+        val clusterStats = resultsObj?.optJSONObject("cluster_stats") ?: root.optJSONObject("cluster_stats")
         val clusterDetails = findClusterDetails(root)
 
         if (clusterDetails != null) {
@@ -358,27 +449,50 @@ object MetaTftRepository {
             while (keys.hasNext()) {
                 val id = keys.next()
                 val row = clusterDetails.optJSONObject(id) ?: continue
-                parseClusterComp(id, row, patch, setNum)?.let { out.add(it) }
+                val statRow = clusterStats?.optJSONObject(id)
+                parseClusterComp(id, row, statRow, patch, setNum)?.let { out.add(it) }
             }
         }
         if (out.isEmpty()) {
             val arr = root.optJSONArray("results")
                 ?: root.optJSONArray("comps")
-                ?: root.optJSONObject("results")?.optJSONArray("data")
+                ?: resultsObj?.optJSONArray("data")
                 ?: root.optJSONArray("data")
             if (arr != null) {
                 for (i in 0 until arr.length()) {
                     val row = arr.optJSONObject(i) ?: continue
                     val id = row.optString("cluster_id", row.optString("id", i.toString()))
-                    parseClusterComp(id, row, patch, setNum)?.let { out.add(it) }
+                    parseClusterComp(id, row, null, patch, setNum)?.let { out.add(it) }
                 }
             }
         }
 
-        return out.sortedWith(compareBy<Comp> { tierRank(it.tier) }.thenBy { it.avgPlace })
+        // Sort by avgPlace and assign S/A/B/C tiers dynamically if MetaTFT didn't provide explicit tiers
+        val sorted = out.sortedBy { it.avgPlace }
+        val total = sorted.size.coerceAtLeast(1)
+        return sorted.mapIndexed { idx, comp ->
+            val finalTier = if (comp.tier in listOf("S", "A", "B", "C", "D")) {
+                comp.tier
+            } else {
+                val pct = idx.toDouble() / total
+                when {
+                    pct < 0.15 -> "S"
+                    pct < 0.45 -> "A"
+                    pct < 0.80 -> "B"
+                    else -> "C"
+                }
+            }
+            comp.copy(tier = finalTier)
+        }.sortedWith(compareBy<Comp> { tierRank(it.tier) }.thenBy { it.avgPlace })
     }
 
-    private fun parseClusterComp(id: String, row: JSONObject, patch: String, setNum: Int): Comp? {
+    private fun parseClusterComp(
+        id: String,
+        row: JSONObject,
+        statRow: JSONObject?,
+        patch: String,
+        setNum: Int
+    ): Comp? {
         val unitsStr = row.optString("units_string")
             .ifBlank { row.optString("unit_string") }
             .ifBlank { row.optString("final_comp") }
@@ -386,13 +500,15 @@ object MetaTftRepository {
             .ifBlank { row.optString("trait_string") }
         val buildsArr = row.optJSONArray("builds")
         val positionsObj = row.optJSONObject("positions")
+            ?: row.optJSONObject("positioning")
+            ?: row.optJSONObject("unit_positions")
 
         val unitItemMap = HashMap<String, List<String>>()
         if (buildsArr != null) {
             for (i in 0 until buildsArr.length()) {
                 val b = buildsArr.optJSONObject(i) ?: continue
                 val unitApi = b.optString("unit")
-                val buildItems = b.optJSONArray("buildName")
+                val buildItems = b.optJSONArray("buildName") ?: b.optJSONArray("items")
                 if (unitApi.isNotBlank() && buildItems != null && !unitItemMap.containsKey(unitApi)) {
                     val list = ArrayList<String>()
                     for (j in 0 until buildItems.length()) {
@@ -411,8 +527,7 @@ object MetaTftRepository {
             val list = ArrayList<String>()
             if (arr != null) {
                 for (i in 0 until arr.length()) {
-                    val item = arr.opt(i)
-                    when (item) {
+                    when (val item = arr.opt(i)) {
                         is String -> if (item.isNotBlank()) list.add(item)
                         is JSONObject -> {
                             val api = item.optString("character_id").ifBlank {
@@ -425,16 +540,11 @@ object MetaTftRepository {
             }
             list
         }
+
         val units = ArrayList<TftUnit>()
         unitApis.forEachIndexed { idx, api ->
-            val lookup = championsMap[api]
-            val posArr = positionsObj?.optJSONArray(api)
-            val cell = posArr?.optJSONObject(0)?.optInt("cell", -1) ?: -1
-            val (r, c) = if (cell in 0..27) {
-                Pair(3 - (cell / 7), cell % 7)
-            } else {
-                Pair(if (idx < 4) 0 else 3, idx % 7)
-            }
+            val lookup = lookupChampion(api)
+            val (r, c) = extractPosition(positionsObj, api, idx, unitApis.size)
             val items = unitItemMap[api] ?: emptyList()
             units.add(
                 TftUnit(
@@ -461,7 +571,10 @@ object MetaTftRepository {
             } else null
         }.sortedByDescending { it.count }
 
-        val places = row.optJSONArray("places")
+        val statsSrc = statRow ?: row.optJSONObject("stats") ?: row
+        val places = statsSrc.optJSONArray("places")
+            ?: statsSrc.optJSONArray("place_counts")
+            ?: row.optJSONArray("places")
         var totalGames = 0.0
         var sumPlace = 0.0
         var top4 = 0.0
@@ -476,29 +589,43 @@ object MetaTftRepository {
             }
         }
 
-        val avgPlace = if (totalGames > 0) sumPlace / totalGames else row.optDouble("avg", 4.5)
-        val winRate = if (totalGames > 0) (wins / totalGames) * 100.0 else row.optDouble("win", 12.0)
-        val top4Rate = if (totalGames > 0) (top4 / totalGames) * 100.0 else row.optDouble("top4", 52.0)
-        val pickRate = row.optDouble("pick", if (totalGames > 0) (totalGames / 100000.0).coerceAtLeast(0.1) else 0.5)
-
-        val tier = row.optString("tier").ifBlank {
-            when {
-                avgPlace <= 4.15 -> "S"
-                avgPlace <= 4.40 -> "A"
-                avgPlace <= 4.65 -> "B"
-                else -> "C"
-            }
+        val avgPlace = if (totalGames > 0) sumPlace / totalGames else {
+            firstDouble(statsSrc, row, listOf("avg", "avg_place", "avgPlace", "mean_place"), 4.5)
         }
+        val winRate = if (totalGames > 0) (wins / totalGames) * 100.0 else {
+            val w = firstDouble(statsSrc, row, listOf("win", "win_rate", "winRate"), 12.0)
+            if (w <= 1.0) w * 100.0 else w
+        }
+        val top4Rate = if (totalGames > 0) (top4 / totalGames) * 100.0 else {
+            val t = firstDouble(statsSrc, row, listOf("top4", "top4_rate", "top4Rate"), 52.0)
+            if (t <= 1.0) t * 100.0 else t
+        }
+        val pickRate = firstDouble(
+            statsSrc,
+            row,
+            listOf("pick", "pick_rate", "pickRate"),
+            if (totalGames > 0) (totalGames / 100000.0).coerceAtLeast(0.1) else 0.5
+        )
 
+        val explicitTier = statsSrc.optString("tier").ifBlank { row.optString("tier") }.uppercase(Locale.US)
         val rawName = buildCompName(row, traits, units)
-        val style = row.optString("levelling", row.optString("style", inferPlaystyle(units)))
-        val difficulty = row.optString("difficulty", if (style.contains("9")) "Hard" else "Medium")
+        val style = row.optString("levelling").ifBlank { row.optString("style", inferPlaystyle(units)) }
+        val rawDiff = row.optString("difficulty")
+        val diffNum = rawDiff.toDoubleOrNull()
+        val difficulty = when {
+            diffNum != null && diffNum < 0.0 -> "Dễ"
+            diffNum != null && diffNum <= 0.05 -> "Trung bình"
+            diffNum != null -> "Khó"
+            rawDiff.isNotBlank() -> rawDiff
+            style.contains("9") -> "Khó"
+            else -> "Trung bình"
+        }
         val carryItems = units.firstOrNull { it.carry }?.items ?: units.first().items
 
         return Comp(
             id = id,
             name = rawName,
-            tier = tier.uppercase(Locale.US),
+            tier = explicitTier,
             style = style,
             difficulty = difficulty,
             avgPlace = avgPlace,
@@ -514,16 +641,70 @@ object MetaTftRepository {
         )
     }
 
+    private fun extractPosition(
+        positionsObj: JSONObject?,
+        api: String,
+        idx: Int,
+        totalUnits: Int
+    ): Pair<Int, Int> {
+        if (positionsObj != null) {
+            val raw = positionsObj.opt(api) ?: positionsObj.opt(normKey(api))
+            when (raw) {
+                is JSONArray -> {
+                    val first = raw.optJSONObject(0)
+                    if (first != null) {
+                        val cell = first.optInt("cell", -1)
+                        if (cell in 0..27) return Pair(cell / 7, cell % 7)
+                        if (first.has("row") && first.has("col")) {
+                            return Pair(first.optInt("row"), first.optInt("col"))
+                        }
+                    } else if (raw.length() > 0) {
+                        val cell = raw.optInt(0, -1)
+                        if (cell in 0..27) return Pair(cell / 7, cell % 7)
+                    }
+                }
+                is JSONObject -> {
+                    val cell = raw.optInt("cell", -1)
+                    if (cell in 0..27) return Pair(cell / 7, cell % 7)
+                    if (raw.has("row") && raw.has("col")) {
+                        return Pair(raw.optInt("row"), raw.optInt("col"))
+                    }
+                }
+                is Number -> {
+                    val cell = raw.toInt()
+                    if (cell in 0..27) return Pair(cell / 7, cell % 7)
+                }
+            }
+        }
+        // Fallback: frontline tanks row 0, backline carries row 3
+        val half = (totalUnits / 2).coerceAtLeast(1)
+        return if (idx < half) Pair(0, (idx + 1).coerceAtMost(6)) else Pair(3, (idx - half).coerceAtMost(6))
+    }
+
+    private fun firstDouble(primary: JSONObject, secondary: JSONObject, keys: List<String>, fallback: Double): Double {
+        for (k in keys) {
+            if (primary.has(k) && !primary.isNull(k)) {
+                val v = primary.optDouble(k, Double.NaN)
+                if (!v.isNaN()) return v
+            }
+            if (secondary.has(k) && !secondary.isNull(k)) {
+                val v = secondary.optDouble(k, Double.NaN)
+                if (!v.isNaN()) return v
+            }
+        }
+        return fallback
+    }
+
     private fun mergeCompDetails(comp: Comp, details: JSONObject): Comp {
         val root = details.optJSONObject("results") ?: details
         val posObj = root.optJSONObject("positions")
+            ?: root.optJSONObject("positioning")
+            ?: root.optJSONObject("unit_positions")
+
         val updatedUnits = if (posObj != null) {
-            comp.units.map { u ->
-                val arr = posObj.optJSONArray(u.apiName)
-                val cell = arr?.optJSONObject(0)?.optInt("cell", -1) ?: -1
-                if (cell in 0..27) {
-                    u.copy(row = (3 - (cell / 7)).coerceIn(0, 3), col = (cell % 7).coerceIn(0, 6))
-                } else u
+            comp.units.mapIndexed { idx, u ->
+                val (r, c) = extractPosition(posObj, u.apiName, idx, comp.units.size)
+                u.copy(row = r.coerceIn(0, 3), col = c.coerceIn(0, 6))
             }
         } else comp.units
 
@@ -563,8 +744,25 @@ object MetaTftRepository {
     }
 
     private fun buildCompName(row: JSONObject, traits: List<TraitCount>, units: List<TftUnit>): String {
+        val nameArr = row.optJSONArray("name")
+        if (nameArr != null && nameArr.length() > 0) {
+            val parts = ArrayList<String>()
+            for (i in 0 until nameArr.length()) {
+                val item = nameArr.optJSONObject(i) ?: continue
+                val api = item.optString("name")
+                val type = item.optString("type")
+                if (api.isNotBlank()) {
+                    val label = if (type == "trait") traitDisplayName(api) else championDisplayName(api)
+                    if (label.isNotBlank()) parts.add(label)
+                }
+            }
+            if (parts.isNotEmpty()) return parts.joinToString(" ")
+        }
+
         val explicit = row.optString("name")
-        if (explicit.isNotBlank() && !explicit.startsWith("TFT")) return explicit
+        if (explicit.isNotBlank() && !explicit.startsWith("[") && !explicit.startsWith("{") && !explicit.startsWith("TFT") && !explicit.startsWith("DA_")) {
+            return explicit
+        }
         val topTrait = traits.firstOrNull()?.name ?: ""
         val carry = units.maxByOrNull { it.items.size * 10 + it.cost }?.name ?: ""
         return listOf(topTrait, carry).filter { it.isNotBlank() }.joinToString(" ").ifBlank { "MetaTFT Comp" }
@@ -606,10 +804,19 @@ object MetaTftRepository {
         else -> 4
     }
 
-    private fun prettifyApiName(raw: String): String =
-        raw.replace(Regex("^TFT\\d*_"), "")
+    private fun normKey(raw: String): String =
+        raw.replace(Regex("^(DA_|TFT\\d+_|Set\\d+_)"), "")
             .replace("Item_", "")
             .replace("Augment_", "")
+            .replace(Regex("(?<=[A-Za-z])\\d+$"), "")
+            .replace(Regex("[^A-Za-z0-9]"), "")
+            .lowercase(Locale.US)
+
+    private fun prettifyApiName(raw: String): String =
+        raw.replace(Regex("^(DA_|TFT\\d+_|Set\\d+_)"), "")
+            .replace("Item_", "")
+            .replace("Augment_", "")
+            .replace(Regex("(?<=[A-Za-z])\\d+(?=_|$)"), "")
             .replace("_", " ")
             .trim()
 
