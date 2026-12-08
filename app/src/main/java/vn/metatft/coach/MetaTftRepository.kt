@@ -144,7 +144,9 @@ object MetaTftRepository {
 
         val comps = parseCompsRoot(root, patch, detectedSet)
         if (comps.isEmpty()) {
-            throw IllegalStateException("Không tìm thấy dữ liệu đội hình từ MetaTFT")
+            val topKeys = root.keys().asSequence().toList().joinToString(", ")
+            val resKeys = root.optJSONObject("results")?.keys()?.asSequence()?.toList()?.take(8)?.joinToString(", ") ?: "none"
+            throw IllegalStateException("Không parse được dữ liệu (top=[$topKeys], results=[$resKeys])")
         }
 
         val augments = loadAugmentsBlocking(context, queue, base, force)
@@ -330,11 +332,26 @@ object MetaTftRepository {
         return "https://raw.communitydragon.org/latest/game/$cleaned"
     }
 
+    private fun findClusterDetails(obj: JSONObject?, depth: Int = 0): JSONObject? {
+        if (obj == null || depth > 3) return null
+        obj.optJSONObject("cluster_details")?.let { return it }
+        val keys = obj.keys()
+        while (keys.hasNext()) {
+            val k = keys.next()
+            val child = obj.optJSONObject(k)
+            if (child != null) {
+                if (child.has("units_string") || child.has("units") || child.has("builds")) {
+                    return obj
+                }
+                findClusterDetails(child, depth + 1)?.let { return it }
+            }
+        }
+        return null
+    }
+
     private fun parseCompsRoot(root: JSONObject, patch: String, setNum: Int): List<Comp> {
         val out = ArrayList<Comp>()
-        val resultsObj = root.optJSONObject("results")
-        val clusterDetails = resultsObj?.optJSONObject("cluster_details")
-            ?: root.optJSONObject("cluster_details")
+        val clusterDetails = findClusterDetails(root)
 
         if (clusterDetails != null) {
             val keys = clusterDetails.keys()
@@ -343,8 +360,12 @@ object MetaTftRepository {
                 val row = clusterDetails.optJSONObject(id) ?: continue
                 parseClusterComp(id, row, patch, setNum)?.let { out.add(it) }
             }
-        } else {
-            val arr = root.optJSONArray("results") ?: root.optJSONArray("comps")
+        }
+        if (out.isEmpty()) {
+            val arr = root.optJSONArray("results")
+                ?: root.optJSONArray("comps")
+                ?: root.optJSONObject("results")?.optJSONArray("data")
+                ?: root.optJSONArray("data")
             if (arr != null) {
                 for (i in 0 until arr.length()) {
                     val row = arr.optJSONObject(i) ?: continue
@@ -359,7 +380,10 @@ object MetaTftRepository {
 
     private fun parseClusterComp(id: String, row: JSONObject, patch: String, setNum: Int): Comp? {
         val unitsStr = row.optString("units_string")
+            .ifBlank { row.optString("unit_string") }
+            .ifBlank { row.optString("final_comp") }
         val traitsStr = row.optString("traits_string")
+            .ifBlank { row.optString("trait_string") }
         val buildsArr = row.optJSONArray("builds")
         val positionsObj = row.optJSONObject("positions")
 
@@ -380,7 +404,27 @@ object MetaTftRepository {
             }
         }
 
-        val unitApis = unitsStr.split(",").map { it.trim() }.filter { it.isNotBlank() }
+        val unitApis = if (unitsStr.isNotBlank()) {
+            unitsStr.split(",").map { it.trim() }.filter { it.isNotBlank() }
+        } else {
+            val arr = row.optJSONArray("units") ?: row.optJSONArray("champions")
+            val list = ArrayList<String>()
+            if (arr != null) {
+                for (i in 0 until arr.length()) {
+                    val item = arr.opt(i)
+                    when (item) {
+                        is String -> if (item.isNotBlank()) list.add(item)
+                        is JSONObject -> {
+                            val api = item.optString("character_id").ifBlank {
+                                item.optString("apiName").ifBlank { item.optString("unit") }
+                            }
+                            if (api.isNotBlank()) list.add(api)
+                        }
+                    }
+                }
+            }
+            list
+        }
         val units = ArrayList<TftUnit>()
         unitApis.forEachIndexed { idx, api ->
             val lookup = championsMap[api]
