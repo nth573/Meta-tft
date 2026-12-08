@@ -124,8 +124,54 @@ object MetaTftRepository {
     }
 
     private fun rankQuery(context: Context): String {
-        val r = AppPrefs.getRank(context)
-        return if (r == "ALL" || r.isBlank()) "" else "&rank=$r"
+        return when (AppPrefs.getRank(context)) {
+            "ALL", "" -> ""
+            "GOLD" -> "&rank=GOLD,PLATINUM,EMERALD,DIAMOND,MASTER,GRANDMASTER,CHALLENGER"
+            "PLATINUM" -> "&rank=PLATINUM,EMERALD,DIAMOND,MASTER,GRANDMASTER,CHALLENGER"
+            "EMERALD" -> "&rank=EMERALD,DIAMOND,MASTER,GRANDMASTER,CHALLENGER"
+            "DIAMOND" -> "&rank=DIAMOND,MASTER,GRANDMASTER,CHALLENGER"
+            "MASTER" -> "&rank=MASTER,GRANDMASTER,CHALLENGER"
+            else -> "&rank=${AppPrefs.getRank(context)}"
+        }
+    }
+
+    fun inspectSampleJson(context: Context): String {
+        val sb = StringBuilder()
+        val files = context.cacheDir.listFiles()?.filter { it.name.endsWith(".json") }?.sortedByDescending { it.lastModified() }.orEmpty()
+        for (f in files) {
+            if (f.name.startsWith("metatft_comps_")) {
+                val raw = f.readText()
+                val root = JSONObject(raw)
+                sb.append("COMPS_FILE=").append(f.name).append("
+")
+                sb.append("TOP_KEYS=").append(root.keys().asSequence().toList()).append("
+")
+                root.optJSONObject("results")?.let { res ->
+                    sb.append("RESULTS_KEYS=").append(res.keys().asSequence().toList()).append("
+")
+                    res.keys().forEach { k ->
+                        val sub = res.optJSONObject(k)
+                        if (sub != null) {
+                            val firstKey = sub.keys().asSequence().firstOrNull()
+                            val sample = if (firstKey != null) sub.opt(firstKey)?.toString()?.take(300) else ""
+                            sb.append("results.").append(k).append("[").append(firstKey).append("]=").append(sample).append("
+")
+                        }
+                    }
+                }
+                break
+            }
+        }
+        for (f in files) {
+            if (f.name.startsWith("comp_detail_")) {
+                sb.append("DETAIL_FILE=").append(f.name).append("
+")
+                sb.append(f.readText().take(800)).append("
+")
+                break
+            }
+        }
+        return sb.toString().ifBlank { "Chưa có file cache JSON nào. Hãy tải danh sách đội hình trước." }
     }
 
     private fun resolveApiBase(context: Context): String {
@@ -916,7 +962,7 @@ object MetaTftRepository {
     private fun fetchText(url: String): String {
         val conn = (URL(url).openConnection() as HttpURLConnection).apply {
             connectTimeout = 10000
-            readTimeout = 12000
+            readTimeout = 25000
             setRequestProperty("Accept", "application/json")
             setRequestProperty("Accept-Encoding", "gzip")
             setRequestProperty("User-Agent", "Mozilla/5.0 (Android) MetaTFTCoach/1.0")
