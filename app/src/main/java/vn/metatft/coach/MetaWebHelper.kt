@@ -16,6 +16,7 @@ import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.widget.ProgressBar
 import android.widget.Toast
+import org.json.JSONArray
 import java.io.ByteArrayInputStream
 
 object MetaWebHelper {
@@ -34,7 +35,11 @@ object MetaWebHelper {
         "nitropay.com",
         "snigelweb.com",
         "googletagmanager.com",
-        "google-analytics.com"
+        "google-analytics.com",
+        "primis.tech",
+        "playwire.com",
+        "intergi.com",
+        "vdo.ai"
     )
 
     private const val CLEAN_UI_JS = """
@@ -45,7 +50,9 @@ object MetaWebHelper {
                 style.innerHTML = `
                     .ad-container, .ad-wrapper, [id*="ad-"], [class*="AdBanner"],
                     [class*="adContainer"], [class*="AppAdvert"], [class*="PatreonBanner"],
-                    [class*="Footer"], footer, ins.adsbygoogle {
+                    [class*="Footer"], footer, ins.adsbygoogle,
+                    [id*="primis"], [class*="primis"], [id*="playwire"], [class*="playwire"],
+                    [class*="VideoAd"], [class*="StickyVideo"], [id*="video-ad"] {
                         display: none !important;
                         height: 0 !important;
                         overflow: hidden !important;
@@ -62,6 +69,25 @@ object MetaWebHelper {
                     return origWrite(txt).catch(function() { return Promise.resolve(); });
                 };
             }
+            // Sync live augment tiers when on augments page
+            if (location.pathname.indexOf('augments') !== -1) {
+                setTimeout(function() {
+                    try {
+                        var rows = document.querySelectorAll('table tbody tr, [class*="TableRow"], [class*="augmentRow"]');
+                        var out = [];
+                        rows.forEach(function(r) {
+                            var txt = (r.innerText || '').trim().split('\n').map(function(s){return s.trim();}).filter(Boolean);
+                            if (txt.length >= 2) {
+                                var tier = txt.find(function(s){ return /^[SABCD]$/.test(s); }) || '';
+                                var name = txt.find(function(s){ return s.length > 2 && !/^[SABCD]$/.test(s) && !/^\d/.test(s); }) || '';
+                                var avgStr = txt.find(function(s){ return /^\d\.\d{1,2}$/.test(s); }) || '4.30';
+                                if (name && tier) out.push([name, tier, parseFloat(avgStr)]);
+                            }
+                        });
+                        if (out.length > 0) AndroidBridge.syncAugments(JSON.stringify(out));
+                    } catch (e) {}
+                }, 1800);
+            }
         })();
     """
 
@@ -71,7 +97,26 @@ object MetaWebHelper {
             val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
             cm.setPrimaryClip(ClipData.newPlainText("MetaTFT", text))
             android.os.Handler(android.os.Looper.getMainLooper()).post {
-                Toast.makeText(context, "Đã copy: ${text.take(24)}...", Toast.LENGTH_SHORT).show()
+                Toast.makeText(context, "Đã copy mã đội hình!", Toast.LENGTH_SHORT).show()
+            }
+        }
+
+        @JavascriptInterface
+        fun syncAugments(jsonArrayStr: String) {
+            try {
+                val arr = JSONArray(jsonArrayStr)
+                val list = ArrayList<Triple<String, String, Double>>(arr.length())
+                for (i in 0 until arr.length()) {
+                    val row = arr.optJSONArray(i) ?: continue
+                    val name = row.optString(0)
+                    val tier = row.optString(1)
+                    val avg = row.optDouble(2, 4.30)
+                    if (name.isNotBlank() && tier.isNotBlank()) {
+                        list.add(Triple(name, tier, avg))
+                    }
+                }
+                if (list.isNotEmpty()) AugmentCatalog.updateLiveTiers(list)
+            } catch (_: Exception) {
             }
         }
     }
