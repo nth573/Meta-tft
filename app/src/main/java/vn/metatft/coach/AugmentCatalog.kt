@@ -1,6 +1,8 @@
 package vn.metatft.coach
 
 import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
@@ -9,6 +11,8 @@ import java.net.URL
 import java.text.Normalizer
 import java.util.Locale
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.math.abs
 import kotlin.math.min
 
 data class AugmentAlias(
@@ -20,7 +24,9 @@ data class AugmentEntry(
     val apiName: String,
     val name: String,
     val aliases: List<AugmentAlias>,
-    val tier: String
+    val tier: String,
+    val iconUrl: String? = null,
+    @Volatile var iconHash: Long? = null
 )
 
 object AugmentCatalog {
@@ -31,6 +37,14 @@ object AugmentCatalog {
     private const val DICT_TTL_MS = 7 * 24 * 60 * 60 * 1000L
     private const val REFRESH_COOLDOWN_MS = 6 * 60 * 60 * 1000L
     private val loaderPool = Executors.newSingleThreadExecutor()
+    private val iconWarmRunning = AtomicBoolean(false)
+
+    private val ocrCacheLock = Any()
+    private val ocrCache = object : LinkedHashMap<String, Pair<AugmentEntry, Float>?>(256, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Pair<AugmentEntry, Float>?>?): Boolean {
+            return size > 300
+        }
+    }
 
     @Volatile
     var entries: List<AugmentEntry> = emptyList()
@@ -54,6 +68,9 @@ object AugmentCatalog {
                 err = e.message ?: "Lỗi mạng"
             }
             onReady(entries.size, err)
+            if (entries.isNotEmpty()) {
+                warmIconHashesAsync(appCtx)
+            }
         }
     }
 
@@ -108,7 +125,23 @@ object AugmentCatalog {
         return out
     }
 
-    private fun parseCdragonNamesInto(rawJson: String, target: MutableMap<String, String>, overwrite: Boolean) {
+    private fun toCdragonIconUrl(rawPath: String, branch: String): String? {
+        if (rawPath.isBlank()) return null
+        val clean = rawPath.trim()
+            .replace('\\', '/')
+            .lowercase(Locale.US)
+            .replace(Regex("\\.(tex|dds)$"), ".png")
+            .trimStart('/')
+        return if (clean.startsWith("http")) clean else "https://raw.communitydragon.org/$branch/game/$clean"
+    }
+
+    private fun parseCdragonInto(
+        rawJson: String,
+        branch: String,
+        nameTarget: MutableMap<String, String>,
+        iconTarget: MutableMap<String, String>?,
+        overwrite: Boolean
+    ) {
         if (rawJson.isBlank()) return
         try {
             val root = JSONObject(rawJson)
@@ -119,8 +152,14 @@ object AugmentCatalog {
                     val api = obj.optString("apiName").trim()
                     val name = obj.optString("name").trim()
                     if (api.isNotBlank() && name.isNotBlank()) {
-                        if (overwrite || !target.containsKey(api)) {
-                            target[api] = name
+                        if (overwrite || !nameTarget.containsKey(api)) {
+                            nameTarget[api] = name
+                        }
+                    }
+                    if (iconTarget != null && api.isNotBlank()) {
+                        val iconUrl = toCdragonIconUrl(obj.optString("icon"), branch)
+                        if (iconUrl != null && (overwrite || !iconTarget.containsKey(api))) {
+                            iconTarget[api] = iconUrl
                         }
                     }
                 }
@@ -167,53 +206,55 @@ object AugmentCatalog {
         context: Context,
         requiredIds: Set<String>,
         onProgress: (done: Int, total: Int, status: String) -> Unit
-    ): Pair<Map<String, String>, Map<String, String>> {
+    ): Triple<Map<String, String>, Map<String, String>, Map<String, String>> {
         val viCache = File(context.cacheDir, "augment_vi_names_v2.json")
         val enCache = File(context.cacheDir, "augment_en_names_v2.json")
+        val iconUrlCache = File(context.cacheDir, "augment_icon_urls_v1.json")
         val stampFile = File(context.cacheDir, "augment_dict_refresh.txt")
 
         val viMap = readMapFromFile(viCache)
         val enMap = readMapFromFile(enCache)
+        val iconUrlMap = readMapFromFile(iconUrlCache)
 
         val missingInVi = requiredIds.count { !viMap.containsKey(it) }
+        val missingIcons = requiredIds.count { !iconUrlMap.containsKey(it) }
         val cacheExpired = !viCache.exists() || (System.currentTimeMillis() - viCache.lastModified() >= DICT_TTL_MS)
         val canRefreshMissing = !stampFile.exists() || (System.currentTimeMillis() - stampFile.lastModified() >= REFRESH_COOLDOWN_MS)
 
-        if (viMap.isEmpty() || cacheExpired || (missingInVi > 0 && canRefreshMissing)) {
-            onProgress(0, 0, "Đang tải từ điển tên Lõi tiếng Việt mới nhất...")
+        if (viMap.isEmpty() || iconUrlMap.isEmpty() || cacheExpired || ((missingInVi > 0 || missingIcons > 0) && canRefreshMissing)) {
+            onProgress(0, 0, "Đang tải từ điển tên & icon Lõi mới nhất...")
             try {
                 val latestVi = httpGetText(CDRAGON_LATEST_VI, timeoutReadMs = 60000)
-                parseCdragonNamesInto(latestVi, viMap, overwrite = true)
+                parseCdragonInto(latestVi, "latest", viMap, iconUrlMap, overwrite = true)
             } catch (_: Exception) {
             }
 
-            // If MetaTFT API contains brand-new patch augments not yet in latest, check PBE Vietnamese data
-            val stillMissingAfterLatest = requiredIds.count { !viMap.containsKey(it) }
+            val stillMissingAfterLatest = requiredIds.count { !viMap.containsKey(it) || !iconUrlMap.containsKey(it) }
             if (stillMissingAfterLatest > 0) {
-                onProgress(0, 0, "Đang bổ sung tên Lõi bản mới (PBE)...")
+                onProgress(0, 0, "Đang bổ sung Lõi bản mới (PBE)...")
                 try {
                     val pbeVi = httpGetText(CDRAGON_PBE_VI, timeoutReadMs = 60000)
-                    parseCdragonNamesInto(pbeVi, viMap, overwrite = false)
+                    parseCdragonInto(pbeVi, "pbe", viMap, iconUrlMap, overwrite = false)
                 } catch (_: Exception) {
                 }
             }
 
-            // Also load English names as secondary alias (helps with mixed/untranslated names like "Arcane Viktor-y")
             if (enMap.isEmpty() || cacheExpired || missingInVi > 0) {
                 onProgress(0, 0, "Đang đồng bộ tên Lõi song ngữ...")
                 try {
                     val latestEn = httpGetText(CDRAGON_LATEST_EN, timeoutReadMs = 60000)
-                    parseCdragonNamesInto(latestEn, enMap, overwrite = true)
+                    parseCdragonInto(latestEn, "latest", enMap, null, overwrite = true)
                 } catch (_: Exception) {
                 }
             }
 
             if (viMap.isNotEmpty()) writeMapToFile(viCache, viMap)
             if (enMap.isNotEmpty()) writeMapToFile(enCache, enMap)
+            if (iconUrlMap.isNotEmpty()) writeMapToFile(iconUrlCache, iconUrlMap)
             try { stampFile.writeText(System.currentTimeMillis().toString()) } catch (_: Exception) {}
         }
 
-        return Pair(viMap, enMap)
+        return Triple(viMap, enMap, iconUrlMap)
     }
 
     private fun fallbackNameFromApiId(apiId: String): String {
@@ -237,7 +278,8 @@ object AugmentCatalog {
         if (apiTiers.isEmpty()) {
             throw IllegalStateException("Không lấy được dữ liệu từ API MetaTFT")
         }
-        val (viMap, enMap) = loadDictionaries(context, apiTiers.keys, onProgress)
+        val (viMap, enMap, iconUrlMap) = loadDictionaries(context, apiTiers.keys, onProgress)
+        val cachedHashes = readMapFromFile(File(context.cacheDir, "augment_icon_hashes_v1.json"))
 
         val list = ArrayList<AugmentEntry>(apiTiers.size)
         val seen = HashSet<String>()
@@ -263,45 +305,163 @@ object AugmentCatalog {
             }
             if (aliases.isEmpty()) continue
 
+            val hashLong = cachedHashes[api]?.let { hex ->
+                try { java.lang.Long.parseUnsignedLong(hex, 16) } catch (_: Exception) { null }
+            }
+
             list.add(
                 AugmentEntry(
                     apiName = api,
                     name = displayName,
                     aliases = aliases,
-                    tier = tier
+                    tier = tier,
+                    iconUrl = iconUrlMap[api],
+                    iconHash = hashLong
                 )
             )
         }
 
         if (list.isEmpty()) throw IllegalStateException("Không tải được danh sách Lõi từ API MetaTFT")
+        synchronized(ocrCacheLock) { ocrCache.clear() }
         entries = list
+    }
+
+    private fun warmIconHashesAsync(context: Context) {
+        if (!iconWarmRunning.compareAndSet(false, true)) return
+        val list = entries
+        val missing = list.filter { it.iconHash == null && !it.iconUrl.isNullOrBlank() }
+        if (missing.isEmpty()) {
+            iconWarmRunning.set(false)
+            return
+        }
+
+        Thread {
+            val pool = Executors.newFixedThreadPool(6)
+            val hashCacheFile = File(context.cacheDir, "augment_icon_hashes_v1.json")
+            val hashMap = readMapFromFile(hashCacheFile)
+            val lock = Any()
+            val futures = missing.map { entry ->
+                pool.submit {
+                    try {
+                        val url = entry.iconUrl ?: return@submit
+                        val conn = (URL(url).openConnection() as HttpURLConnection).apply {
+                            connectTimeout = 8000
+                            readTimeout = 10000
+                            setRequestProperty("User-Agent", "MetaTFT-Coach")
+                        }
+                        if (conn.responseCode in 200..299) {
+                            conn.inputStream.use { stream ->
+                                val bmp = BitmapFactory.decodeStream(stream)
+                                if (bmp != null) {
+                                    val h = computeDHash64(bmp)
+                                    bmp.recycle()
+                                    entry.iconHash = h
+                                    synchronized(lock) {
+                                        hashMap[entry.apiName] = java.lang.Long.toUnsignedString(h, 16)
+                                    }
+                                }
+                            }
+                        }
+                    } catch (_: Exception) {
+                    }
+                }
+            }
+            for (f in futures) {
+                try { f.get() } catch (_: Exception) {}
+            }
+            pool.shutdown()
+            synchronized(lock) {
+                if (hashMap.isNotEmpty()) writeMapToFile(hashCacheFile, hashMap)
+            }
+            iconWarmRunning.set(false)
+        }.start()
+    }
+
+    fun computeDHash64(src: Bitmap): Long {
+        val w = src.width
+        val h = src.height
+        val side = (min(w, h) * 0.72f).toInt().coerceAtLeast(16)
+        val left = ((w - side) / 2).coerceIn(0, (w - side).coerceAtLeast(0))
+        val top = ((h - side) / 2).coerceIn(0, (h - side).coerceAtLeast(0))
+        val inner = Bitmap.createBitmap(src, left, top, side.coerceAtMost(w), side.coerceAtMost(h))
+        val tiny = Bitmap.createScaledBitmap(inner, 9, 8, true)
+        if (inner !== src) inner.recycle()
+
+        var hash = 0L
+        var bit = 0
+        for (y in 0 until 8) {
+            for (x in 0 until 8) {
+                val p1 = tiny.getPixel(x, y)
+                val p2 = tiny.getPixel(x + 1, y)
+                val l1 = 0.299f * ((p1 shr 16) and 0xFF) + 0.587f * ((p1 shr 8) and 0xFF) + 0.114f * (p1 and 0xFF)
+                val l2 = 0.299f * ((p2 shr 16) and 0xFF) + 0.587f * ((p2 shr 8) and 0xFF) + 0.114f * (p2 and 0xFF)
+                if (l1 > l2) {
+                    hash = hash or (1L shl bit)
+                }
+                bit++
+            }
+        }
+        tiny.recycle()
+        return hash
+    }
+
+    fun matchByIconHash(iconCrop: Bitmap): Pair<AugmentEntry, Float>? {
+        val list = entries
+        if (list.isEmpty()) return null
+        val qHash = computeDHash64(iconCrop)
+        var best: AugmentEntry? = null
+        var bestDist = 65
+        for (e in list) {
+            val eh = e.iconHash ?: continue
+            val dist = java.lang.Long.bitCount(qHash xor eh)
+            if (dist < bestDist) {
+                bestDist = dist
+                best = e
+            }
+        }
+        return if (best != null && bestDist <= 12) {
+            val score = (1f - bestDist / 64f).coerceIn(0.75f, 0.99f)
+            Pair(best, score)
+        } else {
+            null
+        }
     }
 
     fun matchByText(ocrRaw: String): Pair<AugmentEntry, Float>? {
         val list = entries
         if (list.isEmpty()) return null
         val q = normText(ocrRaw)
-        if (q.length < 3) return null
-        val qWords = splitNormWords(ocrRaw)
+        if (q.length < 3 || q.length > 64) return null
 
-        // 1. Exact accent-stripped match across all aliases
+        synchronized(ocrCacheLock) {
+            if (ocrCache.containsKey(q)) return ocrCache[q]
+        }
+
         for (e in list) {
             for (al in e.aliases) {
-                if (al.normName == q) return Pair(e, 1.0f)
+                if (al.normName == q) {
+                    val hit = Pair(e, 1.0f)
+                    synchronized(ocrCacheLock) { ocrCache[q] = hit }
+                    return hit
+                }
             }
         }
 
-        // 2. Hybrid substring + Levenshtein + per-word similarity across all aliases
+        val qWords = splitNormWords(ocrRaw)
+        val qLen = q.length
         var best: AugmentEntry? = null
         var bestScore = 0f
+
         for (e in list) {
             for (al in e.aliases) {
+                val tLen = al.normName.length
                 val s = when {
-                    q.contains(al.normName) && al.normName.length >= 6 -> 0.94f
-                    al.normName.contains(q) && q.length >= 6 -> 0.88f
+                    q.contains(al.normName) && tLen >= 6 -> 0.94f
+                    al.normName.contains(q) && qLen >= 6 -> 0.88f
+                    abs(qLen - tLen) > maxOf(4, maxOf(qLen, tLen) / 2) -> 0f
                     else -> {
                         val lev = similarity(q, al.normName)
-                        val tok = tokenScore(qWords, al.words)
+                        val tok = if (qWords.size > 1 && al.words.size > 1) tokenScore(qWords, al.words) else 0f
                         maxOf(lev, tok * 0.95f)
                     }
                 }
@@ -311,7 +471,10 @@ object AugmentCatalog {
                 }
             }
         }
-        return if (best != null && bestScore >= 0.72f) Pair(best, bestScore) else null
+
+        val result = if (best != null && bestScore >= 0.72f) Pair(best, bestScore) else null
+        synchronized(ocrCacheLock) { ocrCache[q] = result }
+        return result
     }
 
     private fun tokenScore(qWords: List<String>, targetWords: List<String>): Float {
@@ -320,7 +483,7 @@ object AugmentCatalog {
         for (tw in targetWords) {
             var bestW = 0f
             for (qw in qWords) {
-                val sim = if (qw == tw) 1f else similarity(qw, tw)
+                val sim = if (qw == tw) 1f else if (abs(qw.length - tw.length) > 3) 0f else similarity(qw, tw)
                 if (sim > bestW) bestW = sim
             }
             if (bestW >= 0.72f) matched += bestW

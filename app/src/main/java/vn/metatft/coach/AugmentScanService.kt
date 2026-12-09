@@ -34,8 +34,10 @@ import android.view.WindowManager
 import android.widget.LinearLayout
 import android.widget.TextView
 import android.widget.Toast
+import com.google.android.gms.tasks.Task
 import com.google.android.gms.tasks.Tasks
 import com.google.mlkit.vision.common.InputImage
+import com.google.mlkit.vision.text.Text
 import com.google.mlkit.vision.text.TextRecognition
 import com.google.mlkit.vision.text.latin.TextRecognizerOptions
 import java.util.concurrent.TimeUnit
@@ -55,8 +57,9 @@ class AugmentScanService : Service() {
         private const val DEFAULT_TEXT_Y = 0.482f
         private const val DEFAULT_BOX_W_RATIO = 0.30f
         private const val DEFAULT_BOX_H_RATIO = 0.105f
-        private const val SCAN_INTERVAL_MS = 500L
-        private const val HIDE_AFTER_MISSES = 5
+        private const val ACTIVE_INTERVAL_MS = 300L
+        private const val IDLE_INTERVAL_MS = 550L
+        private const val HIDE_AFTER_MISSES = 2
     }
 
     private data class ScanLayout(
@@ -84,9 +87,10 @@ class AugmentScanService : Service() {
     private val badges = arrayOfNulls<TextView>(3)
     private val currentMatches = arrayOfNulls<AugmentEntry>(3)
     private val currentScores = FloatArray(3)
+    private val slotMissCount = IntArray(3)
     private var badgesVisible = false
     private var missCount = 0
-    private var singleHitStreak = 0
+    private var frameIndex = 0
 
     private val calBoxes = arrayOfNulls<TextView>(3)
     private val calParams = arrayOfNulls<WindowManager.LayoutParams>(3)
@@ -181,7 +185,7 @@ class AugmentScanService : Service() {
         ).apply {
             setSound(null, null)
             enableVibration(false)
-            description = "Đọc tên Lõi liên tục mỗi 0.5s và đối chiếu hạng S/A/B/C từ API MetaTFT"
+            description = "Tự nhận diện Chọn một, lọc chữ trắng + Icon Hash 2 lớp"
         }
         mgr.createNotificationChannel(ch)
 
@@ -227,7 +231,7 @@ class AugmentScanService : Service() {
         ).build()
 
         val builder = Notification.Builder(this, CHANNEL_ID)
-            .setContentTitle("Đang đọc tên Lõi (0.5s) — Meta TFT by Nth_573")
+            .setContentTitle("Quét Lõi 2 lớp (OCR + Icon) — Meta TFT by Nth_573")
             .setContentText(bodyText)
             .setStyle(Notification.BigTextStyle().bigText(bodyText))
             .setSmallIcon(R.drawable.ic_launcher_foreground)
@@ -258,7 +262,7 @@ class AugmentScanService : Service() {
             running = true
             worker?.post {
                 ensureDisplayMatchesScreen()
-                scheduleTick()
+                scheduleTick(ACTIVE_INTERVAL_MS)
             }
 
             AugmentCatalog.ensureLoaded(
@@ -272,10 +276,10 @@ class AugmentScanService : Service() {
                     main.post {
                         if (count > 0) {
                             updateNotification(
-                                "Sẵn sàng ($count Lõi từ API MetaTFT). Tự động đọc chữ mỗi 0.5s.",
+                                "Sẵn sàng ($count Lõi). Tự bật quét khi thấy bảng Chọn một.",
                                 showProgress = false
                             )
-                            Toast.makeText(this, "Sẵn sàng đọc tên Lõi ($count Lõi)!", Toast.LENGTH_SHORT).show()
+                            Toast.makeText(this, "Sẵn sàng quét Lõi ($count Lõi)!", Toast.LENGTH_SHORT).show()
                         } else {
                             val msg = "Không tải được dữ liệu Lõi (${error ?: "0 mẫu"}). Kiểm tra mạng rồi bật lại Quét Lõi."
                             updateNotification(msg, showProgress = false)
@@ -377,88 +381,97 @@ class AugmentScanService : Service() {
         oldReader?.close()
     }
 
-    private fun scheduleTick() {
+    private fun scheduleTick(delayMs: Long) {
         if (!running) return
         worker?.postDelayed({
-            try {
+            val nextDelay = try {
                 ensureDisplayMatchesScreen()
                 scanFrame()
             } catch (_: Exception) {
+                IDLE_INTERVAL_MS
             }
-            scheduleTick()
-        }, SCAN_INTERVAL_MS)
+            scheduleTick(nextDelay)
+        }, delayMs)
     }
 
-    private fun toContrastBlackOnWhite(src: Bitmap, highLum: Float, lowLum: Float): Bitmap {
+    // Pure white text filter: removes bright colored prismatic/gold glow (high saturation),
+    // keeping only low-saturation bright white TFT text as crisp black on pure white paper.
+    private fun toWhiteTextOnPaper(src: Bitmap, minVal: Int, maxSat: Float): Bitmap {
         val w = src.width
         val h = src.height
         val pixels = IntArray(w * h)
         src.getPixels(pixels, 0, w, 0, 0, w, h)
-        val span = (highLum - lowLum).coerceAtLeast(1f)
+        val edgeVal = (minVal - 35).coerceAtLeast(110)
+        val edgeSat = (maxSat + 0.08f).coerceAtMost(0.48f)
         for (i in pixels.indices) {
             val p = pixels[i]
             val r = (p shr 16) and 0xFF
             val g = (p shr 8) and 0xFF
             val b = p and 0xFF
-            val lum = 0.299f * r + 0.587f * g + 0.114f * b
+            val maxC = maxOf(r, g, b)
+            val minC = minOf(r, g, b)
+            val sat = if (maxC == 0) 1f else (maxC - minC).toFloat() / maxC.toFloat()
             val out = when {
-                lum >= highLum -> 0
-                lum <= lowLum -> 255
-                else -> (255f - ((lum - lowLum) / span) * 255f).toInt().coerceIn(0, 255)
+                maxC >= minVal && sat <= maxSat -> 0
+                maxC >= edgeVal && sat <= edgeSat -> {
+                    val t = ((maxC - edgeVal).toFloat() / (minVal - edgeVal).coerceAtLeast(1)).coerceIn(0f, 1f)
+                    (255f * (1f - t)).toInt().coerceIn(0, 255)
+                }
+                else -> 255
             }
             pixels[i] = (0xFF shl 24) or (out shl 16) or (out shl 8) or out
         }
         return Bitmap.createBitmap(pixels, w, h, Bitmap.Config.ARGB_8888)
     }
 
-    private fun runOcrOnBitmap(bmp: Bitmap): List<String> {
+    private fun detectChooseOneHeader(full: Bitmap): Boolean {
+        val w = full.width
+        val h = full.height
+        val cropW = (w * 0.24f).toInt().coerceIn(80, w)
+        val cropH = (h * 0.075f).toInt().coerceIn(30, h)
+        val left = ((w - cropW) / 2).coerceIn(0, w - cropW)
+        val top = (h * 0.055f).toInt().coerceIn(0, h - cropH)
+
+        val crop = Bitmap.createBitmap(full, left, top, cropW, cropH)
+        val clean = toWhiteTextOnPaper(crop, 170, 0.30f)
+        crop.recycle()
         return try {
-            val result = Tasks.await(
-                recognizer.process(InputImage.fromBitmap(bmp, 0)),
-                900,
+            val res = Tasks.await(
+                recognizer.process(InputImage.fromBitmap(clean, 0)),
+                350,
                 TimeUnit.MILLISECONDS
             )
-            val lines = result.textBlocks
-                .flatMap { it.lines }
-                .map { it.text.trim().trim { ch -> !ch.isLetterOrDigit() && ch != '+' && ch != '-' } }
-                .filter { it.length >= 3 }
-
-            val candidates = LinkedHashSet<String>()
-            for (i in lines.indices) {
-                candidates.add(lines[i])
-                if (i + 1 < lines.size) {
-                    candidates.add("${lines[i]} ${lines[i + 1]}")
-                }
-            }
-            val whole = result.text.replace("\n", " ").trim()
-            if (whole.length >= 3) candidates.add(whole)
-            candidates.toList()
+            val norm = AugmentCatalog.normText(res.text)
+            norm.contains("chonmot") || norm.contains("chon1") ||
+                norm.contains("chooseone") || norm.contains("chonloi")
         } catch (_: Exception) {
-            emptyList()
+            false
+        } finally {
+            clean.recycle()
         }
     }
 
-    private fun evaluateCandidates(
-        candidates: List<String>,
-        curBestEntry: AugmentEntry?,
-        curBestScore: Float,
-        curBestRaw: String
-    ): Triple<String, AugmentEntry?, Float> {
-        var bestEntry = curBestEntry
-        var bestScore = curBestScore
-        var bestRaw = if (curBestRaw.isNotBlank()) curBestRaw else (candidates.firstOrNull() ?: "")
-        for (c in candidates) {
-            val m = AugmentCatalog.matchByText(c)
-            if (m != null && m.second > bestScore) {
-                bestScore = m.second
-                bestEntry = m.first
-                bestRaw = c
+    private fun extractCandidates(result: Text?): List<String> {
+        if (result == null) return emptyList()
+        val lines = result.textBlocks
+            .flatMap { it.lines }
+            .map { it.text.trim().trim { ch -> !ch.isLetterOrDigit() && ch != '+' && ch != '-' } }
+            .filter { it.length >= 3 }
+
+        val candidates = LinkedHashSet<String>(4)
+        if (lines.isNotEmpty()) {
+            candidates.add(lines[0])
+            if (lines.size >= 2) {
+                candidates.add("${lines[0]} ${lines[1]}")
+                candidates.add(lines[1])
             }
         }
-        return Triple(bestRaw, bestEntry, bestScore)
+        val whole = result.text.replace("\n", " ").trim()
+        if (whole.length in 3..50) candidates.add(whole)
+        return candidates.toList()
     }
 
-    private fun readSlotMatch(full: Bitmap, cx: Int, cy: Int, boxW: Int, boxH: Int): Triple<String, AugmentEntry?, Float> {
+    private fun prepareSlotBitmap(full: Bitmap, cx: Int, cy: Int, boxW: Int, boxH: Int, mode: Int): Bitmap {
         val w = full.width
         val h = full.height
         val cropW = boxW.coerceIn(60, w)
@@ -467,52 +480,53 @@ class AugmentScanService : Service() {
         val top = (cy - cropH / 2).coerceIn(0, h - cropH)
 
         val crop = Bitmap.createBitmap(full, left, top, cropW, cropH)
-        val scaled3x = Bitmap.createScaledBitmap(crop, cropW * 3, cropH * 3, true)
+        val scaled2x = Bitmap.createScaledBitmap(crop, cropW * 2, cropH * 2, true)
         crop.recycle()
 
-        var crisp: Bitmap? = null
-        var soft: Bitmap? = null
-        try {
-            // Pass 1: High-contrast black-on-white (best for bright white TFT titles)
-            crisp = toContrastBlackOnWhite(scaled3x, 180f, 110f)
-            var res = evaluateCandidates(runOcrOnBitmap(crisp), null, 0f, "")
-
-            // Pass 2: Softer contrast (helps on glowing prismatic/gold borders or dimmer text)
-            if (res.third < 0.88f) {
-                soft = toContrastBlackOnWhite(scaled3x, 150f, 85f)
-                res = evaluateCandidates(runOcrOnBitmap(soft), res.second, res.third, res.first)
+        return when (mode) {
+            0 -> {
+                val crisp = toWhiteTextOnPaper(scaled2x, 185, 0.28f)
+                scaled2x.recycle()
+                crisp
             }
-
-            // Pass 3: Raw 3x upscaled bitmap fallback
-            if (res.third < 0.85f) {
-                res = evaluateCandidates(runOcrOnBitmap(scaled3x), res.second, res.third, res.first)
+            1 -> {
+                val soft = toWhiteTextOnPaper(scaled2x, 155, 0.36f)
+                scaled2x.recycle()
+                soft
             }
-            return res
-        } finally {
-            crisp?.recycle()
-            soft?.recycle()
-            scaled3x.recycle()
+            else -> scaled2x
         }
     }
 
-    private fun scanFrame() {
-        if (calBar != null) return
+    private fun cropIconForSlot(full: Bitmap, slotX: Float, slotY: Float): Bitmap {
+        val w = full.width
+        val h = full.height
+        val size = (h * 0.135f).toInt().coerceIn(48, minOf(w, h) / 2)
+        val cx = (w * slotX).toInt()
+        val cy = (h * (slotY - 0.145f).coerceAtLeast(0.14f)).toInt()
+        val left = (cx - size / 2).coerceIn(0, w - size)
+        val top = (cy - size / 2).coerceIn(0, h - size)
+        return Bitmap.createBitmap(full, left, top, size, size)
+    }
+
+    private fun scanFrame(): Long {
+        if (calBar != null) return IDLE_INTERVAL_MS
         val doTest = testScanRequested
         if (AugmentCatalog.entries.isEmpty()) {
             if (doTest) {
                 testScanRequested = false
                 main.post { Toast.makeText(this, "Đang tải dữ liệu Lõi, vui lòng đợi vài giây...", Toast.LENGTH_LONG).show() }
             }
-            return
+            return IDLE_INTERVAL_MS
         }
-        val reader = imageReader ?: return
+        val reader = imageReader ?: return IDLE_INTERVAL_MS
         val image = reader.acquireLatestImage()
         if (image == null) {
             if (doTest) {
                 testScanRequested = false
                 main.post { Toast.makeText(this, "Màn hình chưa có khung hình mới (${capW}x${capH})", Toast.LENGTH_SHORT).show() }
             }
-            return
+            return IDLE_INTERVAL_MS
         }
 
         try {
@@ -528,61 +542,8 @@ class AugmentScanService : Service() {
             )
             full.copyPixelsFromBuffer(buffer)
 
-            if (image.width > image.height) {
-                val layout = loadLayout(image.width, image.height)
-                val minSide = minOf(image.width, image.height).toFloat()
-                val boxW = (minSide * layout.boxWRatio).toInt()
-                val boxH = (minSide * layout.boxHRatio).toInt()
-
-                val matches = arrayOfNulls<AugmentEntry>(3)
-                val scores = FloatArray(3)
-                val debugInfo = ArrayList<String>(3)
-                var hitCount = 0
-                var maxScore = 0f
-
-                for (i in 0 until 3) {
-                    val cx = (image.width * layout.slotsX[i]).toInt()
-                    val cy = (image.height * layout.slotsY[i]).toInt()
-                    val (ocrText, entry, score) = readSlotMatch(full, cx, cy, boxW, boxH)
-                    if (entry != null) {
-                        matches[i] = entry
-                        scores[i] = score
-                        if (score > maxScore) maxScore = score
-                        hitCount++
-                        debugInfo.add("${i + 1}:\"$ocrText\"->${entry.name}[${entry.tier}] (${(score * 100).toInt()}%)")
-                    } else {
-                        debugInfo.add("${i + 1}:\"${ocrText.ifBlank { "?" }}\"")
-                    }
-                }
-
-                if (doTest) {
-                    testScanRequested = false
-                    val msg = "OCR ${image.width}x${image.height}:\n${debugInfo.joinToString("\n")}"
-                    main.post { Toast.makeText(this, msg, Toast.LENGTH_LONG).show() }
-                }
-
-                main.post {
-                    if (hitCount == 1 && maxScore >= 0.84f) singleHitStreak++ else if (hitCount != 1) singleHitStreak = 0
-                    val shouldShow = hitCount >= 2 || (badgesVisible && hitCount >= 1) || singleHitStreak >= 2
-                    if (shouldShow) {
-                        missCount = 0
-                        for (i in 0 until 3) {
-                            val newEntry = matches[i]
-                            if (newEntry != null && (currentMatches[i] == null || scores[i] >= currentScores[i])) {
-                                currentMatches[i] = newEntry
-                                currentScores[i] = scores[i]
-                            }
-                        }
-                        badgesVisible = true
-                        showBadges(currentMatches, layout)
-                    } else {
-                        missCount++
-                        if (badgesVisible && missCount >= HIDE_AFTER_MISSES) {
-                            clearBadges()
-                        }
-                    }
-                }
-            } else {
+            if (image.width <= image.height) {
+                full.recycle()
                 if (doTest) {
                     testScanRequested = false
                     main.post {
@@ -590,8 +551,140 @@ class AugmentScanService : Service() {
                     }
                 }
                 main.post { clearBadges() }
+                return IDLE_INTERVAL_MS
+            }
+
+            // Step 1: Ultra-fast header check ("Chọn một")
+            val hasChooseOne = detectChooseOneHeader(full)
+            if (!hasChooseOne && !doTest) {
+                full.recycle()
+                if (badgesVisible) {
+                    main.post {
+                        missCount++
+                        if (missCount >= HIDE_AFTER_MISSES) clearBadges()
+                    }
+                    return ACTIVE_INTERVAL_MS
+                }
+                return IDLE_INTERVAL_MS
+            }
+
+            // Step 2: Parallel 3-slot OCR (+ Icon Hash crops ready if needed)
+            val layout = loadLayout(image.width, image.height)
+            val minSide = minOf(image.width, image.height).toFloat()
+            val boxW = (minSide * layout.boxWRatio).toInt()
+            val boxH = (minSide * layout.boxHRatio).toInt()
+
+            val curMode = frameIndex % 3
+            frameIndex++
+
+            val bitmaps = arrayOfNulls<Bitmap>(3)
+            val iconCrops = arrayOfNulls<Bitmap>(3)
+            val tasks = ArrayList<Task<Text>>(3)
+            for (i in 0 until 3) {
+                val cx = (image.width * layout.slotsX[i]).toInt()
+                val cy = (image.height * layout.slotsY[i]).toInt()
+                val slotMode = if (currentMatches[i] != null && currentScores[i] >= 0.85f) 0 else curMode
+                val bmp = prepareSlotBitmap(full, cx, cy, boxW, boxH, slotMode)
+                bitmaps[i] = bmp
+                iconCrops[i] = cropIconForSlot(full, layout.slotsX[i], layout.slotsY[i])
+                tasks.add(recognizer.process(InputImage.fromBitmap(bmp, 0)))
             }
             full.recycle()
+
+            try {
+                Tasks.await(Tasks.whenAllComplete(tasks), 700, TimeUnit.MILLISECONDS)
+            } catch (_: Exception) {
+            }
+
+            for (i in 0 until 3) {
+                bitmaps[i]?.recycle()
+            }
+
+            val matches = arrayOfNulls<AugmentEntry>(3)
+            val scores = FloatArray(3)
+            val debugInfo = ArrayList<String>(3)
+            var hitCount = 0
+
+            for (i in 0 until 3) {
+                val textRes = if (tasks[i].isSuccessful) tasks[i].result else null
+                val candidates = extractCandidates(textRes)
+                var bestEntry: AugmentEntry? = null
+                var bestScore = 0f
+                var bestRaw = candidates.firstOrNull() ?: ""
+                var sourceTag = "OCR"
+
+                for (c in candidates) {
+                    val m = AugmentCatalog.matchByText(c)
+                    if (m != null && m.second > bestScore) {
+                        bestScore = m.second
+                        bestEntry = m.first
+                        bestRaw = c
+                    }
+                }
+
+                // Layer 2: Icon dHash fallback if OCR missed or low confidence
+                val iconCrop = iconCrops[i]
+                if ((bestEntry == null || bestScore < 0.78f) && iconCrop != null) {
+                    val iconHit = AugmentCatalog.matchByIconHash(iconCrop)
+                    if (iconHit != null && iconHit.second > bestScore) {
+                        bestEntry = iconHit.first
+                        bestScore = iconHit.second
+                        sourceTag = "Icon"
+                    }
+                }
+                iconCrop?.recycle()
+
+                if (bestEntry != null) {
+                    matches[i] = bestEntry
+                    scores[i] = bestScore
+                    hitCount++
+                    debugInfo.add("${i + 1}[$sourceTag]:\"$bestRaw\"->${bestEntry.name}[${bestEntry.tier}] (${(bestScore * 100).toInt()}%)")
+                } else {
+                    debugInfo.add("${i + 1}:\"${bestRaw.ifBlank { "?" }}\"")
+                }
+            }
+
+            if (doTest) {
+                testScanRequested = false
+                val hdr = if (hasChooseOne) "Chọn một=OK" else "Chọn một=Không"
+                val msg = "$hdr (${image.width}x${image.height}):\n${debugInfo.joinToString("\n")}"
+                main.post { Toast.makeText(this, msg, Toast.LENGTH_LONG).show() }
+            }
+
+            main.post {
+                if (hitCount >= 1) {
+                    missCount = 0
+                    for (i in 0 until 3) {
+                        val newEntry = matches[i]
+                        val oldEntry = currentMatches[i]
+                        if (newEntry != null) {
+                            // Immediately replace on Reroll (different augment with solid score) or higher confidence
+                            if (oldEntry == null ||
+                                (newEntry.apiName != oldEntry.apiName && scores[i] >= 0.78f) ||
+                                scores[i] >= currentScores[i]
+                            ) {
+                                currentMatches[i] = newEntry
+                                currentScores[i] = scores[i]
+                            }
+                            slotMissCount[i] = 0
+                        } else if (oldEntry != null) {
+                            slotMissCount[i]++
+                            if (slotMissCount[i] >= 2) {
+                                currentMatches[i] = null
+                                currentScores[i] = 0f
+                            }
+                        }
+                    }
+                    badgesVisible = true
+                    showBadges(currentMatches, layout)
+                } else {
+                    missCount++
+                    if (badgesVisible && missCount >= HIDE_AFTER_MISSES) {
+                        clearBadges()
+                    }
+                }
+            }
+            return ACTIVE_INTERVAL_MS
         } finally {
             image.close()
         }
@@ -819,10 +912,10 @@ class AugmentScanService : Service() {
     private fun clearBadges() {
         badgesVisible = false
         missCount = 0
-        singleHitStreak = 0
         for (i in 0 until 3) {
             currentMatches[i] = null
             currentScores[i] = 0f
+            slotMissCount[i] = 0
             badges[i]?.let {
                 try { wm.removeView(it) } catch (_: Exception) {}
                 badges[i] = null
