@@ -73,48 +73,93 @@ object AugmentCatalog {
         context: Context,
         onProgress: (done: Int, total: Int, status: String) -> Unit
     ) {
-        val cacheFile = File(context.cacheDir, "cdragon_augments_vi.json")
-        val raw = if (cacheFile.exists() && System.currentTimeMillis() - cacheFile.lastModified() < TTL_MS) {
+        val cacheFile = File(context.cacheDir, "cdragon_tft_vi_v2.json")
+        val raw = if (cacheFile.exists() && cacheFile.length() > 10000 &&
+            System.currentTimeMillis() - cacheFile.lastModified() < TTL_MS
+        ) {
             onProgress(0, 0, "Đang đọc danh sách Lõi từ bộ nhớ đệm...")
             cacheFile.readText()
         } else {
-            onProgress(0, 0, "Đang tải danh sách Lõi từ CommunityDragon...")
+            onProgress(0, 0, "Đang tải dữ liệu Lõi từ CommunityDragon...")
             val conn = (URL(CDRAGON_VI).openConnection() as HttpURLConnection).apply {
                 connectTimeout = 20000
                 readTimeout = 60000
                 setRequestProperty("User-Agent", "MetaTFT-Coach")
             }
             val text = conn.inputStream.bufferedReader().readText()
-            cacheFile.writeText(text)
+            if (text.length > 10000) cacheFile.writeText(text)
             text
         }
 
         val root = JSONObject(raw)
-        val arr = root.optJSONArray("augments") ?: return
-        val iconDir = File(context.cacheDir, "aug_icons_v3").apply { mkdirs() }
+        val itemsArr = root.optJSONArray("items") ?: throw IllegalStateException("Thiếu dữ liệu items")
+        val itemMap = HashMap<String, JSONObject>(itemsArr.length())
+        for (i in 0 until itemsArr.length()) {
+            val obj = itemsArr.optJSONObject(i) ?: continue
+            val api = obj.optString("apiName")
+            if (api.isNotBlank()) itemMap[api] = obj
+        }
+
+        // Collect augment apiNames from the latest active set(s) in setData
+        val setData = root.optJSONArray("setData")
+        val setAugments = LinkedHashSet<String>()
+        if (setData != null) {
+            var maxNum = -1
+            for (i in 0 until setData.length()) {
+                val s = setData.optJSONObject(i) ?: continue
+                val augs = s.optJSONArray("augments")
+                if (augs != null && augs.length() > 0) {
+                    val num = s.optInt("number", -1)
+                    if (num > maxNum) maxNum = num
+                }
+            }
+            for (i in 0 until setData.length()) {
+                val s = setData.optJSONObject(i) ?: continue
+                val num = s.optInt("number", -1)
+                if (num >= maxNum - 1 && num > 0) {
+                    val augs = s.optJSONArray("augments") ?: continue
+                    for (j in 0 until augs.length()) {
+                        val api = augs.optString(j)
+                        if (api.isNotBlank()) setAugments.add(api)
+                    }
+                }
+            }
+        }
 
         val candidates = ArrayList<Triple<String, String, String>>()
-        val oldSetRegex = Regex("^TFT([1-9]|1[0-5])_")
-        for (i in 0 until arr.length()) {
-            val obj = arr.optJSONObject(i) ?: continue
-            val api = obj.optString("apiName")
+        val seen = HashSet<String>()
+        fun addCandidate(api: String, obj: JSONObject) {
+            if (!seen.add(api)) return
             val name = obj.optString("name")
             val iconPath = obj.optString("icon")
-            if (api.isBlank() || name.isBlank() || iconPath.isBlank()) continue
-            if (oldSetRegex.containsMatchIn(api)) continue
+            if (name.isBlank() || iconPath.isBlank()) return
             val iconUrl = "https://raw.communitydragon.org/latest/game/" +
                 iconPath.lowercase(Locale.US).replace(".tex", ".png").replace(".dds", ".png").trimStart('/')
             candidates.add(Triple(api, name, iconUrl))
         }
 
-        val sorted = candidates.sortedByDescending { (api, name, _) ->
-            var score = 0
-            if (liveTiers.containsKey(norm(name))) score += 1000
-            if (api.startsWith("TFT19_") || api.startsWith("TFT18_") || api.startsWith("DA_")) score += 500
-            else if (api.startsWith("TFT17_") || api.startsWith("TFT16_")) score += 200
-            else if (api.startsWith("TFT_Augment_")) score += 100
-            score
-        }.take(800)
+        for (api in setAugments) {
+            itemMap[api]?.let { addCandidate(api, it) }
+        }
+
+        // Fallback if setData had no augments
+        if (candidates.isEmpty()) {
+            for ((api, obj) in itemMap) {
+                val iconPath = obj.optString("icon").lowercase(Locale.US)
+                if (iconPath.contains("augment") || api.contains("Augment", ignoreCase = true)) {
+                    addCandidate(api, obj)
+                }
+            }
+        }
+
+        if (candidates.isEmpty()) {
+            throw IllegalStateException("Không tìm thấy danh sách Lõi trong JSON")
+        }
+
+        val iconDir = File(context.cacheDir, "aug_icons_v3").apply { mkdirs() }
+        val sorted = candidates.sortedByDescending { (_, name, _) ->
+            if (liveTiers.containsKey(norm(name))) 1 else 0
+        }.take(600)
 
         val total = sorted.size
         val completed = AtomicInteger(0)
@@ -125,7 +170,7 @@ object AugmentCatalog {
             futures.add(iconPool.submit<AugmentTemplate?> {
                 val bmp = loadIcon(File(iconDir, "${api.hashCode()}.png"), iconUrl)
                 val doneCount = completed.incrementAndGet()
-                if (doneCount % 40 == 0 || doneCount == total) {
+                if (doneCount % 25 == 0 || doneCount == total) {
                     onProgress(doneCount, total, "Đang tải ảnh Lõi: $doneCount / $total...")
                 }
                 if (bmp == null) return@submit null
