@@ -6,6 +6,7 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
+import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.content.res.Configuration
@@ -27,8 +28,10 @@ import android.os.IBinder
 import android.os.Looper
 import android.util.TypedValue
 import android.view.Gravity
+import android.view.MotionEvent
 import android.view.View
 import android.view.WindowManager
+import android.widget.LinearLayout
 import android.widget.TextView
 import android.widget.Toast
 
@@ -40,10 +43,17 @@ class AugmentScanService : Service() {
         private const val NOTIF_ID = 1002
         private const val ACTION_STOP = "vn.metatft.coach.STOP_SCAN"
         private const val ACTION_CALIBRATE = "vn.metatft.coach.CALIBRATE_SCAN"
+        private const val CAL_PREF = "metatft_augment_cal"
 
-        private const val SLOT_Y = 0.339f
-        private const val BOX_RATIO = 0.143f
+        private const val DEFAULT_SLOT_Y = 0.339f
+        private const val DEFAULT_BOX_RATIO = 0.143f
     }
+
+    private data class ScanLayout(
+        val slotsX: FloatArray,
+        val slotsY: FloatArray,
+        val boxRatio: Float
+    )
 
     private lateinit var wm: WindowManager
     private val main = Handler(Looper.getMainLooper())
@@ -57,7 +67,11 @@ class AugmentScanService : Service() {
     private var capH = 0
 
     private val badges = arrayOfNulls<TextView>(3)
-    private val calBoxes = arrayOfNulls<View>(3)
+    private val calBoxes = arrayOfNulls<TextView>(3)
+    private val calParams = arrayOfNulls<WindowManager.LayoutParams>(3)
+    private var calBar: View? = null
+    private var calBoxPx = 0
+
     @Volatile private var running = false
 
     override fun onBind(intent: Intent?): IBinder? = null
@@ -76,8 +90,8 @@ class AugmentScanService : Service() {
                 return START_NOT_STICKY
             }
             ACTION_CALIBRATE -> {
-                main.postDelayed({ showCalibrationBoxes() }, 1500L)
-                Toast.makeText(this, "Vuốt đóng thanh thông báo để kiểm tra khung quét Lõi", Toast.LENGTH_SHORT).show()
+                main.postDelayed({ showCalibrationOverlay() }, 1200L)
+                Toast.makeText(this, "Kéo 3 khung vàng vào đúng 3 ảnh Lõi rồi bấm Lưu", Toast.LENGTH_LONG).show()
                 return START_NOT_STICKY
             }
         }
@@ -112,7 +126,7 @@ class AugmentScanService : Service() {
         super.onDestroy()
         running = false
         clearBadges()
-        clearCalibrationBoxes()
+        clearCalibrationOverlay()
         virtualDisplay?.release()
         imageReader?.close()
         projection?.stop()
@@ -217,13 +231,46 @@ class AugmentScanService : Service() {
         return Pair(p.x, p.y)
     }
 
-    // Dynamic slot X ratios matching CoachingTFT formula for any aspect ratio (16:9, 20:9, etc.)
-    private fun slotXRatios(width: Int, height: Int): FloatArray {
+    private fun defaultLayout(width: Int, height: Int): ScanLayout {
         val h = height.toFloat()
         val w = width.toFloat().coerceAtLeast(1f)
         val spacing = ((0.458f * h) / w).coerceIn(0.14f, 0.27f)
         val centerX = (((h * 0.126f) / w) + 0.5f).coerceAtMost(0.6f)
-        return floatArrayOf(centerX - spacing, centerX, centerX + spacing)
+        return ScanLayout(
+            slotsX = floatArrayOf(centerX - spacing, centerX, centerX + spacing),
+            slotsY = floatArrayOf(DEFAULT_SLOT_Y, DEFAULT_SLOT_Y, DEFAULT_SLOT_Y),
+            boxRatio = DEFAULT_BOX_RATIO
+        )
+    }
+
+    private fun loadLayout(width: Int, height: Int): ScanLayout {
+        val prefs = getSharedPreferences(CAL_PREF, Context.MODE_PRIVATE)
+        val key = "${minOf(width, height)}x${maxOf(width, height)}"
+        val saved = prefs.getString(key, null) ?: return defaultLayout(width, height)
+        return try {
+            val parts = saved.split(",")
+            if (parts.size != 7) return defaultLayout(width, height)
+            ScanLayout(
+                slotsX = floatArrayOf(parts[0].toFloat(), parts[1].toFloat(), parts[2].toFloat()),
+                slotsY = floatArrayOf(parts[3].toFloat(), parts[4].toFloat(), parts[5].toFloat()),
+                boxRatio = parts[6].toFloat().coerceIn(0.06f, 0.35f)
+            )
+        } catch (_: Exception) {
+            defaultLayout(width, height)
+        }
+    }
+
+    private fun saveLayout(width: Int, height: Int, layout: ScanLayout) {
+        val key = "${minOf(width, height)}x${maxOf(width, height)}"
+        val value = listOf(
+            layout.slotsX[0], layout.slotsX[1], layout.slotsX[2],
+            layout.slotsY[0], layout.slotsY[1], layout.slotsY[2],
+            layout.boxRatio
+        ).joinToString(",")
+        getSharedPreferences(CAL_PREF, Context.MODE_PRIVATE)
+            .edit()
+            .putString(key, value)
+            .apply()
     }
 
     private fun ensureDisplayMatchesScreen() {
@@ -264,7 +311,7 @@ class AugmentScanService : Service() {
     }
 
     private fun scanFrame() {
-        if (AugmentCatalog.templates.isEmpty()) return
+        if (calBar != null || AugmentCatalog.templates.isEmpty()) return
         val reader = imageReader ?: return
         val image = reader.acquireLatestImage() ?: return
         try {
@@ -281,14 +328,14 @@ class AugmentScanService : Service() {
             full.copyPixelsFromBuffer(buffer)
 
             if (image.width > image.height) {
-                val slotsX = slotXRatios(image.width, image.height)
-                val boxSize = (image.height * BOX_RATIO).toInt().coerceAtLeast(24)
-                val cy = (image.height * SLOT_Y).toInt()
+                val layout = loadLayout(image.width, image.height)
+                val boxSize = (image.height * layout.boxRatio).toInt().coerceAtLeast(24)
                 val matches = arrayOfNulls<AugmentTemplate>(3)
                 var hitCount = 0
 
                 for (i in 0 until 3) {
-                    val cx = (image.width * slotsX[i]).toInt()
+                    val cx = (image.width * layout.slotsX[i]).toInt()
+                    val cy = (image.height * layout.slotsY[i]).toInt()
                     val m = AugmentCatalog.matchRegion(full, cx, cy, boxSize)
                     if (m != null) {
                         matches[i] = m.first
@@ -298,7 +345,7 @@ class AugmentScanService : Service() {
 
                 main.post {
                     if (hitCount >= 2) {
-                        showBadges(matches, slotsX)
+                        showBadges(matches, layout)
                     } else {
                         clearBadges()
                     }
@@ -312,7 +359,7 @@ class AugmentScanService : Service() {
         }
     }
 
-    private fun showBadges(matches: Array<AugmentTemplate?>, slotsX: FloatArray) {
+    private fun showBadges(matches: Array<AugmentTemplate?>, layout: ScanLayout) {
         val (screenW, screenH) = currentScreenSize()
 
         for (i in 0 until 3) {
@@ -340,8 +387,8 @@ class AugmentScanService : Service() {
                     PixelFormat.TRANSLUCENT
                 ).apply {
                     gravity = Gravity.TOP or Gravity.START
-                    x = (screenW * slotsX[i]).toInt() - dp(40)
-                    y = (screenH * (SLOT_Y - 0.14f)).toInt().coerceAtLeast(dp(12))
+                    x = (screenW * layout.slotsX[i]).toInt() - dp(40)
+                    y = (screenH * (layout.slotsY[i] - 0.14f)).toInt().coerceAtLeast(dp(12))
                 }
                 wm.addView(tv, params)
                 badges[i] = tv
@@ -353,49 +400,174 @@ class AugmentScanService : Service() {
         }
     }
 
-    private fun showCalibrationBoxes() {
-        clearCalibrationBoxes()
+    private fun showCalibrationOverlay() {
+        clearCalibrationOverlay()
+        clearBadges()
         val (screenW, screenH) = currentScreenSize()
-        val slotsX = slotXRatios(screenW, screenH)
-        val boxPx = (minOf(screenW, screenH) * BOX_RATIO).toInt().coerceAtLeast(dp(36))
-        val cy = (screenH * SLOT_Y).toInt()
+        val layout = loadLayout(screenW, screenH)
+        calBoxPx = (minOf(screenW, screenH) * layout.boxRatio).toInt().coerceAtLeast(dp(40))
+
+        val overlayType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
+        } else {
+            @Suppress("DEPRECATION")
+            WindowManager.LayoutParams.TYPE_PHONE
+        }
 
         for (i in 0 until 3) {
-            val v = View(this).apply {
+            val tv = TextView(this).apply {
+                text = "Lõi ${i + 1}"
+                setTextColor(Palette.gold)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+                typeface = Typeface.DEFAULT_BOLD
+                gravity = Gravity.CENTER
                 background = GradientDrawable().apply {
-                    setColor(Color.TRANSPARENT)
+                    setColor(Color.parseColor("#33FFD25A"))
                     setStroke(dp(2), Palette.gold)
                     cornerRadius = dpF(8f)
                 }
             }
             val params = WindowManager.LayoutParams(
-                boxPx,
-                boxPx,
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                    WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
-                } else {
-                    @Suppress("DEPRECATION")
-                    WindowManager.LayoutParams.TYPE_PHONE
-                },
-                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE,
+                calBoxPx,
+                calBoxPx,
+                overlayType,
+                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE,
                 PixelFormat.TRANSLUCENT
             ).apply {
                 gravity = Gravity.TOP or Gravity.START
-                x = (screenW * slotsX[i]).toInt() - boxPx / 2
-                y = cy - boxPx / 2
+                x = (screenW * layout.slotsX[i]).toInt() - calBoxPx / 2
+                y = (screenH * layout.slotsY[i]).toInt() - calBoxPx / 2
             }
-            wm.addView(v, params)
-            calBoxes[i] = v
+
+            var startX = 0
+            var startY = 0
+            var downRawX = 0f
+            var downRawY = 0f
+            tv.setOnTouchListener { _, event ->
+                when (event.actionMasked) {
+                    MotionEvent.ACTION_DOWN -> {
+                        startX = params.x
+                        startY = params.y
+                        downRawX = event.rawX
+                        downRawY = event.rawY
+                        true
+                    }
+                    MotionEvent.ACTION_MOVE -> {
+                        params.x = (startX + (event.rawX - downRawX).toInt()).coerceIn(0, screenW - calBoxPx)
+                        params.y = (startY + (event.rawY - downRawY).toInt()).coerceIn(0, screenH - calBoxPx)
+                        wm.updateViewLayout(tv, params)
+                        true
+                    }
+                    else -> false
+                }
+            }
+            wm.addView(tv, params)
+            calBoxes[i] = tv
+            calParams[i] = params
         }
-        main.postDelayed({ clearCalibrationBoxes() }, 4000L)
+
+        // Bottom control bar for resize / reset / save / cancel
+        val bar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(10), dp(6), dp(10), dp(6))
+            background = roundedBg(Color.parseColor("#EE0B1220"), dpF(16f), Palette.gold, dp(1))
+        }
+
+        fun makeBtn(label: String, bgColor: Int, txtColor: Int, onClick: () -> Unit): TextView {
+            return TextView(this).apply {
+                text = label
+                setTextColor(txtColor)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+                typeface = Typeface.DEFAULT_BOLD
+                setPadding(dp(10), dp(6), dp(10), dp(6))
+                background = roundedBg(bgColor, dpF(10f))
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply { marginStart = dp(4); marginEnd = dp(4) }
+                setOnClickListener { onClick() }
+            }
+        }
+
+        bar.addView(makeBtn("Nhỏ -", Palette.cardSoft, Palette.text) {
+            resizeCalibrationBoxes(-dp(6), screenW, screenH)
+        })
+        bar.addView(makeBtn("To +", Palette.cardSoft, Palette.text) {
+            resizeCalibrationBoxes(dp(6), screenW, screenH)
+        })
+        bar.addView(makeBtn("Mặc định", Palette.cardSoft, Palette.textDim) {
+            val def = defaultLayout(screenW, screenH)
+            calBoxPx = (minOf(screenW, screenH) * def.boxRatio).toInt().coerceAtLeast(dp(40))
+            for (i in 0 until 3) {
+                val p = calParams[i] ?: continue
+                val v = calBoxes[i] ?: continue
+                p.width = calBoxPx
+                p.height = calBoxPx
+                p.x = (screenW * def.slotsX[i]).toInt() - calBoxPx / 2
+                p.y = (screenH * def.slotsY[i]).toInt() - calBoxPx / 2
+                wm.updateViewLayout(v, p)
+            }
+        })
+        bar.addView(makeBtn("Lưu", Palette.gold, Color.BLACK) {
+            val sx = FloatArray(3)
+            val sy = FloatArray(3)
+            for (i in 0 until 3) {
+                val p = calParams[i] ?: continue
+                sx[i] = ((p.x + calBoxPx / 2f) / screenW.toFloat()).coerceIn(0.05f, 0.95f)
+                sy[i] = ((p.y + calBoxPx / 2f) / screenH.toFloat()).coerceIn(0.05f, 0.95f)
+            }
+            val ratio = (calBoxPx.toFloat() / minOf(screenW, screenH).toFloat()).coerceIn(0.06f, 0.35f)
+            saveLayout(screenW, screenH, ScanLayout(sx, sy, ratio))
+            clearCalibrationOverlay()
+            Toast.makeText(this, "Đã lưu vị trí khung quét Lõi!", Toast.LENGTH_SHORT).show()
+        })
+        bar.addView(makeBtn("Hủy", Palette.cardSoft, Color.parseColor("#FF5C5C")) {
+            clearCalibrationOverlay()
+        })
+
+        val barParams = WindowManager.LayoutParams(
+            WindowManager.LayoutParams.WRAP_CONTENT,
+            WindowManager.LayoutParams.WRAP_CONTENT,
+            overlayType,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE,
+            PixelFormat.TRANSLUCENT
+        ).apply {
+            gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
+            y = dp(18)
+        }
+        wm.addView(bar, barParams)
+        calBar = bar
     }
 
-    private fun clearCalibrationBoxes() {
+    private fun resizeCalibrationBoxes(delta: Int, screenW: Int, screenH: Int) {
+        val oldPx = calBoxPx
+        val newPx = (calBoxPx + delta).coerceIn(dp(36), minOf(screenW, screenH) / 2)
+        if (newPx == oldPx) return
+        calBoxPx = newPx
+        val shift = (newPx - oldPx) / 2
+        for (i in 0 until 3) {
+            val p = calParams[i] ?: continue
+            val v = calBoxes[i] ?: continue
+            p.width = newPx
+            p.height = newPx
+            p.x = (p.x - shift).coerceIn(0, screenW - newPx)
+            p.y = (p.y - shift).coerceIn(0, screenH - newPx)
+            wm.updateViewLayout(v, p)
+        }
+    }
+
+    private fun clearCalibrationOverlay() {
         for (i in 0 until 3) {
             calBoxes[i]?.let {
                 try { wm.removeView(it) } catch (_: Exception) {}
                 calBoxes[i] = null
+                calParams[i] = null
             }
+        }
+        calBar?.let {
+            try { wm.removeView(it) } catch (_: Exception) {}
+            calBar = null
         }
     }
 
