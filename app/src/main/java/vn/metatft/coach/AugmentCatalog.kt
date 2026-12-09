@@ -7,7 +7,6 @@ import java.net.HttpURLConnection
 import java.net.URL
 import java.text.Normalizer
 import java.util.Locale
-import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 import kotlin.math.min
 
@@ -15,38 +14,19 @@ data class AugmentEntry(
     val apiName: String,
     val name: String,
     val normName: String,
-    val tier: String,
-    val avgPlace: Double
+    val words: List<String>,
+    val tier: String
 )
 
 object AugmentCatalog {
     private const val METATFT_TIERS_API = "https://api-hc.metatft.com/tft-stat-api/augments_tiers"
     private const val CDRAGON_VI = "https://raw.communitydragon.org/latest/cdragon/tft/vi_vn.json"
-    private const val TTL_MS = 6 * 60 * 60 * 1000L
+    private const val DICT_TTL_MS = 7 * 24 * 60 * 60 * 1000L
     private val loaderPool = Executors.newSingleThreadExecutor()
 
     @Volatile
     var entries: List<AugmentEntry> = emptyList()
         private set
-
-    private val apiTiers = ConcurrentHashMap<String, String>()
-    private val liveTiers = ConcurrentHashMap<String, Pair<String, Double>>()
-
-    fun updateLiveTiers(list: List<Triple<String, String, Double>>) {
-        for ((name, tier, avg) in list) {
-            liveTiers[normText(name)] = Pair(tier.uppercase(Locale.US), avg)
-        }
-        if (entries.isNotEmpty()) {
-            entries = entries.map { e ->
-                val apiTier = apiTiers[e.apiName]
-                val live = liveTiers[e.normName]
-                e.copy(
-                    tier = apiTier ?: live?.first ?: e.tier,
-                    avgPlace = live?.second ?: e.avgPlace
-                )
-            }
-        }
-    }
 
     fun ensureLoaded(
         context: Context,
@@ -112,94 +92,92 @@ object AugmentCatalog {
         return out
     }
 
-    private fun loadBlocking(
+    // Build & cache lightweight ID -> Vietnamese name dictionary (never hits web pages)
+    private fun loadViNameMap(
         context: Context,
         onProgress: (done: Int, total: Int, status: String) -> Unit
-    ) {
-        onProgress(0, 0, "Đang tải bảng hạng Lõi từ MetaTFT API...")
-        val fetchedTiers = fetchMetaTftTiers(context)
-        apiTiers.clear()
-        apiTiers.putAll(fetchedTiers)
-
-        val cacheFile = File(context.cacheDir, "cdragon_tft_vi_v2.json")
-        val raw = if (cacheFile.exists() && cacheFile.length() > 10000 &&
-            System.currentTimeMillis() - cacheFile.lastModified() < TTL_MS
+    ): Map<String, String> {
+        val miniCache = File(context.cacheDir, "augment_vi_names_v1.json")
+        if (miniCache.exists() && miniCache.length() > 500 &&
+            System.currentTimeMillis() - miniCache.lastModified() < DICT_TTL_MS
         ) {
-            onProgress(0, 0, "Đang đọc tên Lõi tiếng Việt từ bộ nhớ đệm...")
-            cacheFile.readText()
+            val obj = JSONObject(miniCache.readText())
+            val map = HashMap<String, String>(obj.length())
+            val keys = obj.keys()
+            while (keys.hasNext()) {
+                val k = keys.next()
+                map[k] = obj.optString(k)
+            }
+            if (map.isNotEmpty()) return map
+        }
+
+        val cdragonCache = File(context.cacheDir, "cdragon_tft_vi_v2.json")
+        val raw = if (cdragonCache.exists() && cdragonCache.length() > 10000 &&
+            System.currentTimeMillis() - cdragonCache.lastModified() < DICT_TTL_MS
+        ) {
+            onProgress(0, 0, "Đang lập chỉ mục tên Lõi tiếng Việt...")
+            cdragonCache.readText()
         } else {
-            onProgress(0, 0, "Đang tải tên Lõi tiếng Việt từ CommunityDragon...")
+            onProgress(0, 0, "Đang tải từ điển tên Lõi tiếng Việt (chỉ 1 lần)...")
             val conn = (URL(CDRAGON_VI).openConnection() as HttpURLConnection).apply {
                 connectTimeout = 20000
                 readTimeout = 60000
                 setRequestProperty("User-Agent", "MetaTFT-Coach")
             }
             val text = conn.inputStream.bufferedReader().readText()
-            if (text.length > 10000) cacheFile.writeText(text)
+            if (text.length > 10000) cdragonCache.writeText(text)
             text
         }
 
         val root = JSONObject(raw)
         val itemsArr = root.optJSONArray("items") ?: throw IllegalStateException("Thiếu dữ liệu items")
-        val itemMap = HashMap<String, String>(itemsArr.length())
+        val map = HashMap<String, String>(itemsArr.length())
+        val miniJson = JSONObject()
         for (i in 0 until itemsArr.length()) {
             val obj = itemsArr.optJSONObject(i) ?: continue
             val api = obj.optString("apiName")
             val name = obj.optString("name")
             if (api.isNotBlank() && name.isNotBlank()) {
-                itemMap[api] = name
+                map[api] = name
+                miniJson.put(api, name)
             }
         }
+        if (map.isNotEmpty()) {
+            miniCache.writeText(miniJson.toString())
+        }
+        return map
+    }
 
-        val list = ArrayList<AugmentEntry>()
+    private fun loadBlocking(
+        context: Context,
+        onProgress: (done: Int, total: Int, status: String) -> Unit
+    ) {
+        onProgress(0, 0, "Đang tải bảng hạng Lõi từ MetaTFT API...")
+        val apiTiers = fetchMetaTftTiers(context)
+        if (apiTiers.isEmpty()) {
+            throw IllegalStateException("Không lấy được dữ liệu từ API MetaTFT")
+        }
+        val itemMap = loadViNameMap(context, onProgress)
+
+        val list = ArrayList<AugmentEntry>(apiTiers.size)
         val seen = HashSet<String>()
-        fun addEntry(api: String, name: String) {
-            if (!seen.add(api)) return
+        for ((api, tier) in apiTiers) {
+            if (!seen.add(api)) continue
+            val name = itemMap[api] ?: continue
             val nn = normText(name)
-            if (nn.length < 3) return
-            val live = liveTiers[nn]
-            val resolvedTier = apiTiers[api] ?: live?.first ?: "?"
+            if (nn.length < 3) continue
             list.add(
                 AugmentEntry(
                     apiName = api,
                     name = name,
                     normName = nn,
-                    tier = resolvedTier,
-                    avgPlace = live?.second ?: 4.30
+                    words = splitNormWords(name),
+                    tier = tier
                 )
             )
         }
 
-        // 1. All augments from MetaTFT augments_tiers API
-        for (api in fetchedTiers.keys) {
-            itemMap[api]?.let { addEntry(api, it) }
-        }
-
-        // 2. Supplement with latest setData augments
-        val setData = root.optJSONArray("setData")
-        if (setData != null) {
-            var maxNum = -1
-            for (i in 0 until setData.length()) {
-                val s = setData.optJSONObject(i) ?: continue
-                val augs = s.optJSONArray("augments")
-                if (augs != null && augs.length() > 0) {
-                    val num = s.optInt("number", -1)
-                    if (num > maxNum) maxNum = num
-                }
-            }
-            for (i in 0 until setData.length()) {
-                val s = setData.optJSONObject(i) ?: continue
-                if (s.optInt("number", -1) == maxNum && maxNum > 0) {
-                    val augs = s.optJSONArray("augments") ?: continue
-                    for (j in 0 until augs.length()) {
-                        val api = augs.optString(j)
-                        if (api.isNotBlank()) itemMap[api]?.let { addEntry(api, it) }
-                    }
-                }
-            }
-        }
-
-        if (list.isEmpty()) throw IllegalStateException("Không tìm thấy danh sách Lõi")
+        if (list.isEmpty()) throw IllegalStateException("Không ghép được tên Lõi với API MetaTFT")
         entries = list
     }
 
@@ -208,20 +186,25 @@ object AugmentCatalog {
         if (list.isEmpty()) return null
         val q = normText(ocrRaw)
         if (q.length < 3) return null
+        val qWords = splitNormWords(ocrRaw)
 
         // 1. Exact accent-stripped match
         for (e in list) {
             if (e.normName == q) return Pair(e, 1.0f)
         }
 
-        // 2. Best fuzzy match (handles minor OCR typos or extra characters)
+        // 2. Hybrid substring + Levenshtein + per-word similarity
         var best: AugmentEntry? = null
         var bestScore = 0f
         for (e in list) {
-            val s = if (q.contains(e.normName) && e.normName.length >= 6) {
-                0.92f
-            } else {
-                similarity(q, e.normName)
+            val s = when {
+                q.contains(e.normName) && e.normName.length >= 6 -> 0.94f
+                e.normName.contains(q) && q.length >= 6 -> 0.88f
+                else -> {
+                    val lev = similarity(q, e.normName)
+                    val tok = tokenScore(qWords, e.words)
+                    maxOf(lev, tok * 0.95f)
+                }
             }
             if (s > bestScore) {
                 bestScore = s
@@ -229,6 +212,22 @@ object AugmentCatalog {
             }
         }
         return if (best != null && bestScore >= 0.72f) Pair(best, bestScore) else null
+    }
+
+    private fun tokenScore(qWords: List<String>, targetWords: List<String>): Float {
+        if (qWords.isEmpty() || targetWords.isEmpty()) return 0f
+        var matched = 0f
+        for (tw in targetWords) {
+            var bestW = 0f
+            for (qw in qWords) {
+                val sim = if (qw == tw) 1f else similarity(qw, tw)
+                if (sim > bestW) bestW = sim
+            }
+            if (bestW >= 0.75f) matched += bestW
+        }
+        val recall = matched / targetWords.size.toFloat()
+        val precision = matched / qWords.size.toFloat()
+        return if (recall + precision == 0f) 0f else (2f * recall * precision) / (recall + precision)
     }
 
     private fun similarity(a: String, b: String): Float {
@@ -254,11 +253,22 @@ object AugmentCatalog {
         return prev[n]
     }
 
-    fun normText(s: String): String {
-        val decomposed = Normalizer.normalize(s, Normalizer.Form.NFD)
-        val noMarks = decomposed.replace(Regex("\\p{M}+"), "")
+    private fun stripAccents(s: String): String {
+        return Normalizer.normalize(s, Normalizer.Form.NFD)
+            .replace(Regex("\\p{M}+"), "")
             .replace('đ', 'd')
             .replace('Đ', 'D')
-        return noMarks.lowercase(Locale.US).replace(Regex("[^a-z0-9]"), "")
+            .lowercase(Locale.US)
+    }
+
+    private fun splitNormWords(s: String): List<String> {
+        return stripAccents(s)
+            .replace(Regex("[^a-z0-9\\s]"), " ")
+            .split(Regex("\\s+"))
+            .filter { it.isNotBlank() }
+    }
+
+    fun normText(s: String): String {
+        return stripAccents(s).replace(Regex("[^a-z0-9]"), "")
     }
 }
