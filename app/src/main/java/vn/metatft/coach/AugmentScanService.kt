@@ -50,11 +50,11 @@ class AugmentScanService : Service() {
         private const val ACTION_STOP = "vn.metatft.coach.STOP_SCAN"
         private const val ACTION_CALIBRATE = "vn.metatft.coach.CALIBRATE_SCAN"
         private const val ACTION_TEST_SCAN = "vn.metatft.coach.TEST_SCAN"
-        private const val CAL_PREF = "metatft_augment_cal_text"
+        private const val CAL_PREF = "metatft_augment_cal_text_v2"
 
-        private const val DEFAULT_TEXT_Y = 0.485f
-        private const val DEFAULT_BOX_W_RATIO = 0.28f
-        private const val DEFAULT_BOX_H_RATIO = 0.095f
+        private const val DEFAULT_TEXT_Y = 0.482f
+        private const val DEFAULT_BOX_W_RATIO = 0.30f
+        private const val DEFAULT_BOX_H_RATIO = 0.105f
         private const val SCAN_INTERVAL_MS = 500L
         private const val HIDE_AFTER_MISSES = 5
     }
@@ -86,6 +86,7 @@ class AugmentScanService : Service() {
     private val currentScores = FloatArray(3)
     private var badgesVisible = false
     private var missCount = 0
+    private var singleHitStreak = 0
 
     private val calBoxes = arrayOfNulls<TextView>(3)
     private val calParams = arrayOfNulls<WindowManager.LayoutParams>(3)
@@ -123,7 +124,7 @@ class AugmentScanService : Service() {
             }
         }
 
-        val initialNotif = buildNotification("Đang tải bảng hạng MetaTFT API...", showProgress = true)
+        val initialNotif = buildNotification("Đang tải full danh sách Lõi từ MetaTFT API...", showProgress = true)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             startForeground(NOTIF_ID, initialNotif, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION)
         } else {
@@ -305,8 +306,8 @@ class AugmentScanService : Service() {
     private fun defaultLayout(width: Int, height: Int): ScanLayout {
         val h = height.toFloat()
         val w = width.toFloat().coerceAtLeast(1f)
-        val spacing = ((0.458f * h) / w).coerceIn(0.14f, 0.27f)
-        val centerX = (((h * 0.126f) / w) + 0.5f).coerceAtMost(0.6f)
+        val spacing = ((0.42f * h) / w).coerceIn(0.15f, 0.25f)
+        val centerX = 0.50f
         return ScanLayout(
             slotsX = floatArrayOf(centerX - spacing, centerX, centerX + spacing),
             slotsY = floatArrayOf(DEFAULT_TEXT_Y, DEFAULT_TEXT_Y, DEFAULT_TEXT_Y),
@@ -346,7 +347,6 @@ class AugmentScanService : Service() {
 
     private fun ensureDisplayMatchesScreen() {
         val (sw, sh) = currentScreenSize()
-        // Capture at 3/4 resolution for maximum OCR sharpness while remaining lightweight
         val targetW = ((sw * 3) / 4).coerceAtLeast(640)
         val targetH = ((sh * 3) / 4).coerceAtLeast(360)
         if (targetW == capW && targetH == capH && virtualDisplay != null) return
@@ -389,12 +389,12 @@ class AugmentScanService : Service() {
         }, SCAN_INTERVAL_MS)
     }
 
-    // Convert bright white TFT text on dark patterned background into crisp anti-aliased black text on pure white paper
-    private fun toHighContrastBlackOnWhite(src: Bitmap): Bitmap {
+    private fun toContrastBlackOnWhite(src: Bitmap, highLum: Float, lowLum: Float): Bitmap {
         val w = src.width
         val h = src.height
         val pixels = IntArray(w * h)
         src.getPixels(pixels, 0, w, 0, 0, w, h)
+        val span = (highLum - lowLum).coerceAtLeast(1f)
         for (i in pixels.indices) {
             val p = pixels[i]
             val r = (p shr 16) and 0xFF
@@ -402,9 +402,9 @@ class AugmentScanService : Service() {
             val b = p and 0xFF
             val lum = 0.299f * r + 0.587f * g + 0.114f * b
             val out = when {
-                lum >= 185f -> 0
-                lum <= 115f -> 255
-                else -> (255f - ((lum - 115f) / 70f) * 255f).toInt().coerceIn(0, 255)
+                lum >= highLum -> 0
+                lum <= lowLum -> 255
+                else -> (255f - ((lum - lowLum) / span) * 255f).toInt().coerceIn(0, 255)
             }
             pixels[i] = (0xFF shl 24) or (out shl 16) or (out shl 8) or out
         }
@@ -420,21 +420,42 @@ class AugmentScanService : Service() {
             )
             val lines = result.textBlocks
                 .flatMap { it.lines }
-                .map { it.text.trim() }
+                .map { it.text.trim().trim { ch -> !ch.isLetterOrDigit() && ch != '+' && ch != '-' } }
                 .filter { it.length >= 3 }
 
             val candidates = LinkedHashSet<String>()
-            if (lines.isNotEmpty()) {
-                candidates.add(lines[0])
-                if (lines.size >= 2) candidates.add("${lines[0]} ${lines[1]}")
+            for (i in lines.indices) {
+                candidates.add(lines[i])
+                if (i + 1 < lines.size) {
+                    candidates.add("${lines[i]} ${lines[i + 1]}")
+                }
             }
-            for (l in lines) candidates.add(l)
             val whole = result.text.replace("\n", " ").trim()
-            if (whole.isNotBlank()) candidates.add(whole)
+            if (whole.length >= 3) candidates.add(whole)
             candidates.toList()
         } catch (_: Exception) {
             emptyList()
         }
+    }
+
+    private fun evaluateCandidates(
+        candidates: List<String>,
+        curBestEntry: AugmentEntry?,
+        curBestScore: Float,
+        curBestRaw: String
+    ): Triple<String, AugmentEntry?, Float> {
+        var bestEntry = curBestEntry
+        var bestScore = curBestScore
+        var bestRaw = if (curBestRaw.isNotBlank()) curBestRaw else (candidates.firstOrNull() ?: "")
+        for (c in candidates) {
+            val m = AugmentCatalog.matchByText(c)
+            if (m != null && m.second > bestScore) {
+                bestScore = m.second
+                bestEntry = m.first
+                bestRaw = c
+            }
+        }
+        return Triple(bestRaw, bestEntry, bestScore)
     }
 
     private fun readSlotMatch(full: Bitmap, cx: Int, cy: Int, boxW: Int, boxH: Int): Triple<String, AugmentEntry?, Float> {
@@ -448,39 +469,28 @@ class AugmentScanService : Service() {
         val crop = Bitmap.createBitmap(full, left, top, cropW, cropH)
         val scaled3x = Bitmap.createScaledBitmap(crop, cropW * 3, cropH * 3, true)
         crop.recycle()
-        val crisp = toHighContrastBlackOnWhite(scaled3x)
 
+        var crisp: Bitmap? = null
+        var soft: Bitmap? = null
         try {
-            val crispCandidates = runOcrOnBitmap(crisp)
-            var bestEntry: AugmentEntry? = null
-            var bestScore = 0f
-            var bestRaw = crispCandidates.firstOrNull() ?: ""
+            // Pass 1: High-contrast black-on-white (best for bright white TFT titles)
+            crisp = toContrastBlackOnWhite(scaled3x, 180f, 110f)
+            var res = evaluateCandidates(runOcrOnBitmap(crisp), null, 0f, "")
 
-            for (c in crispCandidates) {
-                val m = AugmentCatalog.matchByText(c)
-                if (m != null && m.second > bestScore) {
-                    bestScore = m.second
-                    bestEntry = m.first
-                    bestRaw = c
-                }
+            // Pass 2: Softer contrast (helps on glowing prismatic/gold borders or dimmer text)
+            if (res.third < 0.88f) {
+                soft = toContrastBlackOnWhite(scaled3x, 150f, 85f)
+                res = evaluateCandidates(runOcrOnBitmap(soft), res.second, res.third, res.first)
             }
 
-            // Fallback to raw 3x upscaled bitmap if crisp version didn't get a high-confidence hit
-            if (bestScore < 0.85f) {
-                val rawCandidates = runOcrOnBitmap(scaled3x)
-                if (bestRaw.isBlank()) bestRaw = rawCandidates.firstOrNull() ?: ""
-                for (c in rawCandidates) {
-                    val m = AugmentCatalog.matchByText(c)
-                    if (m != null && m.second > bestScore) {
-                        bestScore = m.second
-                        bestEntry = m.first
-                        bestRaw = c
-                    }
-                }
+            // Pass 3: Raw 3x upscaled bitmap fallback
+            if (res.third < 0.85f) {
+                res = evaluateCandidates(runOcrOnBitmap(scaled3x), res.second, res.third, res.first)
             }
-            return Triple(bestRaw, bestEntry, bestScore)
+            return res
         } finally {
-            crisp.recycle()
+            crisp?.recycle()
+            soft?.recycle()
             scaled3x.recycle()
         }
     }
@@ -528,6 +538,7 @@ class AugmentScanService : Service() {
                 val scores = FloatArray(3)
                 val debugInfo = ArrayList<String>(3)
                 var hitCount = 0
+                var maxScore = 0f
 
                 for (i in 0 until 3) {
                     val cx = (image.width * layout.slotsX[i]).toInt()
@@ -536,6 +547,7 @@ class AugmentScanService : Service() {
                     if (entry != null) {
                         matches[i] = entry
                         scores[i] = score
+                        if (score > maxScore) maxScore = score
                         hitCount++
                         debugInfo.add("${i + 1}:\"$ocrText\"->${entry.name}[${entry.tier}] (${(score * 100).toInt()}%)")
                     } else {
@@ -550,7 +562,9 @@ class AugmentScanService : Service() {
                 }
 
                 main.post {
-                    if (hitCount >= 2 || (badgesVisible && hitCount >= 1)) {
+                    if (hitCount == 1 && maxScore >= 0.84f) singleHitStreak++ else if (hitCount != 1) singleHitStreak = 0
+                    val shouldShow = hitCount >= 2 || (badgesVisible && hitCount >= 1) || singleHitStreak >= 2
+                    if (shouldShow) {
                         missCount = 0
                         for (i in 0 until 3) {
                             val newEntry = matches[i]
@@ -805,6 +819,7 @@ class AugmentScanService : Service() {
     private fun clearBadges() {
         badgesVisible = false
         missCount = 0
+        singleHitStreak = 0
         for (i in 0 until 3) {
             currentMatches[i] = null
             currentScores[i] = 0f
