@@ -21,7 +21,9 @@ data class AugmentTemplate(
     val name: String,
     val tier: String,
     val avgPlace: Double,
-    val features: FloatArray
+    val gray8: FloatArray,
+    val gray16: FloatArray,
+    val rgb16: FloatArray
 )
 
 object AugmentCatalog {
@@ -100,7 +102,7 @@ object AugmentCatalog {
             if (api.isNotBlank()) itemMap[api] = obj
         }
 
-        // Collect augment apiNames from the latest active set(s) in setData
+        // Collect augment apiNames ONLY from the latest active set (maxNum)
         val setData = root.optJSONArray("setData")
         val setAugments = LinkedHashSet<String>()
         if (setData != null) {
@@ -116,7 +118,7 @@ object AugmentCatalog {
             for (i in 0 until setData.length()) {
                 val s = setData.optJSONObject(i) ?: continue
                 val num = s.optInt("number", -1)
-                if (num >= maxNum - 1 && num > 0) {
+                if (num == maxNum && maxNum > 0) {
                     val augs = s.optJSONArray("augments") ?: continue
                     for (j in 0 until augs.length()) {
                         val api = augs.optString(j)
@@ -142,7 +144,6 @@ object AugmentCatalog {
             itemMap[api]?.let { addCandidate(api, it) }
         }
 
-        // Fallback if setData had no augments
         if (candidates.isEmpty()) {
             for ((api, obj) in itemMap) {
                 val iconPath = obj.optString("icon").lowercase(Locale.US)
@@ -157,10 +158,7 @@ object AugmentCatalog {
         }
 
         val iconDir = File(context.cacheDir, "aug_icons_v3").apply { mkdirs() }
-        val sorted = candidates.sortedByDescending { (_, name, _) ->
-            if (liveTiers.containsKey(norm(name))) 1 else 0
-        }.take(600)
-
+        val sorted = candidates.take(600)
         val total = sorted.size
         val completed = AtomicInteger(0)
         onProgress(0, total, "Đang tải ảnh Lõi: 0 / $total...")
@@ -174,7 +172,7 @@ object AugmentCatalog {
                     onProgress(doneCount, total, "Đang tải ảnh Lõi: $doneCount / $total...")
                 }
                 if (bmp == null) return@submit null
-                val feat = extractFeatures(bmp, compositeDarkBg = true)
+                val (g8, g16, rgb16) = extractFeatures(bmp, compositeDarkBg = true)
                 bmp.recycle()
                 val live = liveTiers[norm(name)]
                 AugmentTemplate(
@@ -182,7 +180,9 @@ object AugmentCatalog {
                     name = name,
                     tier = live?.first ?: "A",
                     avgPlace = live?.second ?: 4.30,
-                    features = feat
+                    gray8 = g8,
+                    gray16 = g16,
+                    rgb16 = rgb16
                 )
             })
         }
@@ -217,7 +217,22 @@ object AugmentCatalog {
         }
     }
 
-    fun extractFeatures(bmp: Bitmap, compositeDarkBg: Boolean = false): FloatArray {
+    private fun zncc(arr: FloatArray): FloatArray {
+        var mean = 0f
+        for (v in arr) mean += v
+        mean /= arr.size
+        var sumSq = 0f
+        for (i in arr.indices) {
+            arr[i] -= mean
+            sumSq += arr[i] * arr[i]
+        }
+        val norm = sqrt(sumSq).coerceAtLeast(1e-5f)
+        for (i in arr.indices) arr[i] /= norm
+        return arr
+    }
+
+    // Crop inner 64%, composite on TFT dark bg if template, extract 8x8 gray + 16x16 gray + 16x16 RGB
+    fun extractFeatures(bmp: Bitmap, compositeDarkBg: Boolean = false): Triple<FloatArray, FloatArray, FloatArray> {
         val w = bmp.width
         val h = bmp.height
         val cropW = (w * 0.64f).toInt().coerceAtLeast(8)
@@ -236,58 +251,52 @@ object AugmentCatalog {
             cropped
         }
 
-        val scaled = Bitmap.createScaledBitmap(prepared, 10, 10, true)
+        val s8 = Bitmap.createScaledBitmap(prepared, 8, 8, true)
+        val s16 = Bitmap.createScaledBitmap(prepared, 16, 16, true)
         if (prepared !== cropped) prepared.recycle()
         cropped.recycle()
 
-        val pixels = IntArray(100)
-        scaled.getPixels(pixels, 0, 10, 0, 0, 10, 10)
-        scaled.recycle()
+        val p8 = IntArray(64)
+        s8.getPixels(p8, 0, 8, 0, 0, 8, 8)
+        s8.recycle()
+        val g8 = FloatArray(64)
+        for (i in 0 until 64) {
+            val p = p8[i]
+            val r = (p shr 16) and 0xFF
+            val g = (p shr 8) and 0xFF
+            val b = p and 0xFF
+            g8[i] = (0.299f * r + 0.587f * g + 0.114f * b) / 255f
+        }
 
-        val out = FloatArray(300)
-        var mean = 0f
-        for (i in 0 until 100) {
-            val p = pixels[i]
+        val p16 = IntArray(256)
+        s16.getPixels(p16, 0, 16, 0, 0, 16, 16)
+        s16.recycle()
+        val g16 = FloatArray(256)
+        val rgb16 = FloatArray(768)
+        for (i in 0 until 256) {
+            val p = p16[i]
             val r = ((p shr 16) and 0xFF) / 255f
             val g = ((p shr 8) and 0xFF) / 255f
             val b = (p and 0xFF) / 255f
-            out[i * 3] = r
-            out[i * 3 + 1] = g
-            out[i * 3 + 2] = b
-            mean += r + g + b
+            g16[i] = 0.299f * r + 0.587f * g + 0.114f * b
+            rgb16[i * 3] = r
+            rgb16[i * 3 + 1] = g
+            rgb16[i * 3 + 2] = b
         }
-        mean /= 300f
-        var sumSq = 0f
-        for (i in out.indices) {
-            out[i] -= mean
-            sumSq += out[i] * out[i]
-        }
-        val norm = sqrt(sumSq).coerceAtLeast(1e-5f)
-        for (i in out.indices) out[i] /= norm
-        return out
+
+        return Triple(zncc(g8), zncc(g16), zncc(rgb16))
     }
 
-    fun match(patchBmp: Bitmap): Pair<AugmentTemplate, Float>? {
-        val list = templates
-        if (list.isEmpty()) return null
-        val feat = extractFeatures(patchBmp, compositeDarkBg = false)
-        var best: AugmentTemplate? = null
-        var bestScore = -1f
-        for (t in list) {
-            var dot = 0f
-            val tf = t.features
-            for (i in feat.indices) dot += feat[i] * tf[i]
-            if (dot > bestScore) {
-                bestScore = dot
-                best = t
-            }
-        }
-        return if (best != null) Pair(best, bestScore) else null
+    private fun dot(a: FloatArray, b: FloatArray): Float {
+        var s = 0f
+        for (i in a.indices) s += a[i] * b[i]
+        return s
     }
 
     fun matchRegionBest(full: Bitmap, cx: Int, cy: Int, baseBox: Int): Pair<AugmentTemplate, Float>? {
-        if (templates.isEmpty()) return null
-        val step = (baseBox * 0.12f).toInt().coerceAtLeast(4)
+        val list = templates
+        if (list.isEmpty()) return null
+        val step = (baseBox * 0.10f).toInt().coerceAtLeast(3)
         val offsets = arrayOf(
             0 to 0,
             -step to 0,
@@ -295,7 +304,7 @@ object AugmentCatalog {
             0 to -step,
             0 to step
         )
-        val scales = floatArrayOf(0.88f, 1.0f, 1.14f)
+        val scales = floatArrayOf(0.84f, 0.96f, 1.08f, 1.20f)
 
         var bestTemplate: AugmentTemplate? = null
         var bestScore = -1f
@@ -307,20 +316,39 @@ object AugmentCatalog {
                 val left = (cx + dx - box / 2).coerceIn(0, full.width - box)
                 val top = (cy + dy - box / 2).coerceIn(0, full.height - box)
                 val crop = Bitmap.createBitmap(full, left, top, box, box)
-                val res = match(crop)
+                val (g8, g16, rgb16) = extractFeatures(crop, compositeDarkBg = false)
                 crop.recycle()
-                if (res != null && res.second > bestScore) {
-                    bestScore = res.second
-                    bestTemplate = res.first
+
+                // Coarse filter by 8x8 gray shape -> keep top 10 for 16x16 fine check
+                val topIdx = IntArray(10) { -1 }
+                val topVal = FloatArray(10) { -2f }
+                for (idx in list.indices) {
+                    val s = dot(g8, list[idx].gray8)
+                    if (s > topVal[9]) {
+                        var pos = 9
+                        while (pos > 0 && s > topVal[pos - 1]) {
+                            topVal[pos] = topVal[pos - 1]
+                            topIdx[pos] = topIdx[pos - 1]
+                            pos--
+                        }
+                        topVal[pos] = s
+                        topIdx[pos] = idx
+                    }
+                }
+
+                for (k in 0 until 10) {
+                    val idx = topIdx[k]
+                    if (idx < 0) break
+                    val t = list[idx]
+                    val fineScore = 0.72f * dot(g16, t.gray16) + 0.28f * dot(rgb16, t.rgb16)
+                    if (fineScore > bestScore) {
+                        bestScore = fineScore
+                        bestTemplate = t
+                    }
                 }
             }
         }
         return if (bestTemplate != null) Pair(bestTemplate, bestScore) else null
-    }
-
-    fun matchRegion(full: Bitmap, cx: Int, cy: Int, baseBox: Int): Pair<AugmentTemplate, Float>? {
-        val best = matchRegionBest(full, cx, cy, baseBox) ?: return null
-        return if (best.second >= 0.38f) best else null
     }
 
     private fun norm(s: String): String =

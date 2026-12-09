@@ -69,24 +69,32 @@ object MetaWebHelper {
                     return origWrite(txt).catch(function() { return Promise.resolve(); });
                 };
             }
-            // Sync live augment tiers when on augments page
-            if (location.pathname.indexOf('augments') !== -1) {
-                setTimeout(function() {
+            if (location.pathname.indexOf('augments') !== -1 && !window.__nthAugTimer) {
+                var tries = 0;
+                window.__nthAugTimer = setInterval(function() {
+                    tries++;
                     try {
-                        var rows = document.querySelectorAll('table tbody tr, [class*="TableRow"], [class*="augmentRow"]');
+                        var rows = document.querySelectorAll('table tbody tr, [class*="TableRow"], [class*="augmentRow"], [role="row"]');
                         var out = [];
                         rows.forEach(function(r) {
-                            var txt = (r.innerText || '').trim().split('\n').map(function(s){return s.trim();}).filter(Boolean);
+                            var txt = (r.innerText || '').trim().split(/\n+/).map(function(s){return s.trim();}).filter(Boolean);
                             if (txt.length >= 2) {
                                 var tier = txt.find(function(s){ return /^[SABCD]$/.test(s); }) || '';
-                                var name = txt.find(function(s){ return s.length > 2 && !/^[SABCD]$/.test(s) && !/^\d/.test(s); }) || '';
+                                var name = txt.find(function(s){ return s.length > 2 && !/^[SABCD]$/.test(s) && !/^\d/.test(s) && !/%$/.test(s); }) || '';
                                 var avgStr = txt.find(function(s){ return /^\d\.\d{1,2}$/.test(s); }) || '4.30';
                                 if (name && tier) out.push([name, tier, parseFloat(avgStr)]);
                             }
                         });
-                        if (out.length > 0) AndroidBridge.syncAugments(JSON.stringify(out));
+                        if (out.length >= 10) {
+                            clearInterval(window.__nthAugTimer);
+                            window.__nthAugTimer = null;
+                            AndroidBridge.syncAugments(JSON.stringify(out));
+                        } else if (tries >= 8) {
+                            clearInterval(window.__nthAugTimer);
+                            window.__nthAugTimer = null;
+                        }
                     } catch (e) {}
-                }, 1800);
+                }, 1500);
             }
         })();
     """
@@ -115,7 +123,12 @@ object MetaWebHelper {
                         list.add(Triple(name, tier, avg))
                     }
                 }
-                if (list.isNotEmpty()) AugmentCatalog.updateLiveTiers(list)
+                if (list.isNotEmpty()) {
+                    AugmentCatalog.updateLiveTiers(list)
+                    android.os.Handler(android.os.Looper.getMainLooper()).post {
+                        Toast.makeText(context, "Đã đồng bộ ${list.size} hạng Lõi từ MetaTFT!", Toast.LENGTH_SHORT).show()
+                    }
+                }
             } catch (_: Exception) {
             }
         }
