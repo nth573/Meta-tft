@@ -1,5 +1,6 @@
 package vn.metatft.coach
 
+import android.app.Activity
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -88,10 +89,10 @@ class AugmentScanService : Service() {
             startForeground(NOTIF_ID, initialNotif)
         }
 
-        val code = intent?.getIntExtra(EXTRA_RESULT_CODE, -1) ?: -1
+        val code = intent?.getIntExtra(EXTRA_RESULT_CODE, Activity.RESULT_CANCELED) ?: Activity.RESULT_CANCELED
         @Suppress("DEPRECATION")
         val data = intent?.getParcelableExtra<Intent>(EXTRA_DATA)
-        if (code != -1 && data != null) {
+        if (code == Activity.RESULT_OK && data != null) {
             startProjection(code, data)
         } else {
             Toast.makeText(this, "Không nhận được quyền ghi màn hình", Toast.LENGTH_SHORT).show()
