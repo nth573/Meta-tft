@@ -27,8 +27,9 @@ data class AugmentTemplate(
 )
 
 object AugmentCatalog {
+    private const val METATFT_TIERS_API = "https://api-hc.metatft.com/tft-stat-api/augments_tiers"
     private const val CDRAGON_VI = "https://raw.communitydragon.org/latest/cdragon/tft/vi_vn.json"
-    private const val TTL_MS = 24 * 60 * 60 * 1000L
+    private const val TTL_MS = 6 * 60 * 60 * 1000L
     private val loaderPool = Executors.newSingleThreadExecutor()
     private val iconPool = Executors.newFixedThreadPool(8)
 
@@ -36,6 +37,7 @@ object AugmentCatalog {
     var templates: List<AugmentTemplate> = emptyList()
         private set
 
+    private val apiTiers = ConcurrentHashMap<String, String>()
     private val liveTiers = ConcurrentHashMap<String, Pair<String, Double>>()
 
     fun updateLiveTiers(entries: List<Triple<String, String, Double>>) {
@@ -44,8 +46,10 @@ object AugmentCatalog {
         }
         if (templates.isNotEmpty()) {
             templates = templates.map { t ->
+                val apiTier = apiTiers[t.apiName]
                 val live = liveTiers[norm(t.name)]
-                if (live != null) t.copy(tier = live.first, avgPlace = live.second) else t
+                val resolved = apiTier ?: live?.first ?: t.tier
+                t.copy(tier = resolved, avgPlace = live?.second ?: t.avgPlace)
             }
         }
     }
@@ -71,18 +75,68 @@ object AugmentCatalog {
         }
     }
 
+    private fun fetchMetaTftTiers(context: Context): Map<String, String> {
+        val out = LinkedHashMap<String, String>()
+        val cacheFile = File(context.cacheDir, "metatft_augments_tiers.json")
+        val raw = try {
+            val conn = (URL(METATFT_TIERS_API).openConnection() as HttpURLConnection).apply {
+                connectTimeout = 10000
+                readTimeout = 15000
+                setRequestProperty("User-Agent", "Mozilla/5.0")
+                setRequestProperty("Accept", "application/json")
+            }
+            if (conn.responseCode in 200..299) {
+                val text = conn.inputStream.bufferedReader().readText()
+                if (text.contains("tierList")) cacheFile.writeText(text)
+                text
+            } else if (cacheFile.exists()) {
+                cacheFile.readText()
+            } else ""
+        } catch (_: Exception) {
+            if (cacheFile.exists()) cacheFile.readText() else ""
+        }
+
+        if (raw.isBlank()) return out
+        try {
+            val root = JSONObject(raw)
+            val c1 = root.optJSONObject("content")
+            val c2 = c1?.optJSONObject("content")
+            val tierList = c2?.optJSONArray("tierList") ?: c1?.optJSONArray("tierList") ?: return out
+            for (i in 0 until tierList.length()) {
+                val tObj = tierList.optJSONObject(i) ?: continue
+                val label = tObj.optString("label").trim().uppercase(Locale.US)
+                if (label.isBlank()) continue
+                val arr = tObj.optJSONArray("content") ?: continue
+                for (j in 0 until arr.length()) {
+                    val item = arr.optJSONObject(j) ?: continue
+                    val id = item.optString("id").trim()
+                    if (id.isNotBlank()) {
+                        out[id] = label
+                    }
+                }
+            }
+        } catch (_: Exception) {
+        }
+        return out
+    }
+
     private fun loadBlocking(
         context: Context,
         onProgress: (done: Int, total: Int, status: String) -> Unit
     ) {
+        onProgress(0, 0, "Đang tải bảng hạng Lõi từ MetaTFT API...")
+        val fetchedTiers = fetchMetaTftTiers(context)
+        apiTiers.clear()
+        apiTiers.putAll(fetchedTiers)
+
         val cacheFile = File(context.cacheDir, "cdragon_tft_vi_v2.json")
         val raw = if (cacheFile.exists() && cacheFile.length() > 10000 &&
             System.currentTimeMillis() - cacheFile.lastModified() < TTL_MS
         ) {
-            onProgress(0, 0, "Đang đọc danh sách Lõi từ bộ nhớ đệm...")
+            onProgress(0, 0, "Đang đọc dữ liệu icon Lõi từ bộ nhớ đệm...")
             cacheFile.readText()
         } else {
-            onProgress(0, 0, "Đang tải dữ liệu Lõi từ CommunityDragon...")
+            onProgress(0, 0, "Đang tải dữ liệu icon Lõi từ CommunityDragon...")
             val conn = (URL(CDRAGON_VI).openConnection() as HttpURLConnection).apply {
                 connectTimeout = 20000
                 readTimeout = 60000
@@ -102,32 +156,6 @@ object AugmentCatalog {
             if (api.isNotBlank()) itemMap[api] = obj
         }
 
-        // Collect augment apiNames ONLY from the latest active set (maxNum)
-        val setData = root.optJSONArray("setData")
-        val setAugments = LinkedHashSet<String>()
-        if (setData != null) {
-            var maxNum = -1
-            for (i in 0 until setData.length()) {
-                val s = setData.optJSONObject(i) ?: continue
-                val augs = s.optJSONArray("augments")
-                if (augs != null && augs.length() > 0) {
-                    val num = s.optInt("number", -1)
-                    if (num > maxNum) maxNum = num
-                }
-            }
-            for (i in 0 until setData.length()) {
-                val s = setData.optJSONObject(i) ?: continue
-                val num = s.optInt("number", -1)
-                if (num == maxNum && maxNum > 0) {
-                    val augs = s.optJSONArray("augments") ?: continue
-                    for (j in 0 until augs.length()) {
-                        val api = augs.optString(j)
-                        if (api.isNotBlank()) setAugments.add(api)
-                    }
-                }
-            }
-        }
-
         val candidates = ArrayList<Triple<String, String, String>>()
         val seen = HashSet<String>()
         fun addCandidate(api: String, obj: JSONObject) {
@@ -140,25 +168,41 @@ object AugmentCatalog {
             candidates.add(Triple(api, name, iconUrl))
         }
 
-        for (api in setAugments) {
+        // 1. Primary source: exact augment IDs from MetaTFT augments_tiers API
+        for (api in fetchedTiers.keys) {
             itemMap[api]?.let { addCandidate(api, it) }
         }
 
-        if (candidates.isEmpty()) {
-            for ((api, obj) in itemMap) {
-                val iconPath = obj.optString("icon").lowercase(Locale.US)
-                if (iconPath.contains("augment") || api.contains("Augment", ignoreCase = true)) {
-                    addCandidate(api, obj)
+        // 2. Supplement with latest setData augments (in case API omits brand-new augments)
+        val setData = root.optJSONArray("setData")
+        if (setData != null) {
+            var maxNum = -1
+            for (i in 0 until setData.length()) {
+                val s = setData.optJSONObject(i) ?: continue
+                val augs = s.optJSONArray("augments")
+                if (augs != null && augs.length() > 0) {
+                    val num = s.optInt("number", -1)
+                    if (num > maxNum) maxNum = num
+                }
+            }
+            for (i in 0 until setData.length()) {
+                val s = setData.optJSONObject(i) ?: continue
+                if (s.optInt("number", -1) == maxNum && maxNum > 0) {
+                    val augs = s.optJSONArray("augments") ?: continue
+                    for (j in 0 until augs.length()) {
+                        val api = augs.optString(j)
+                        if (api.isNotBlank()) itemMap[api]?.let { addCandidate(api, it) }
+                    }
                 }
             }
         }
 
         if (candidates.isEmpty()) {
-            throw IllegalStateException("Không tìm thấy danh sách Lõi trong JSON")
+            throw IllegalStateException("Không tìm thấy danh sách Lõi")
         }
 
-        val iconDir = File(context.cacheDir, "aug_icons_v3").apply { mkdirs() }
-        val sorted = candidates.take(600)
+        val iconDir = File(context.cacheDir, "aug_icons_v4").apply { mkdirs() }
+        val sorted = candidates.take(450)
         val total = sorted.size
         val completed = AtomicInteger(0)
         onProgress(0, total, "Đang tải ảnh Lõi: 0 / $total...")
@@ -172,13 +216,14 @@ object AugmentCatalog {
                     onProgress(doneCount, total, "Đang tải ảnh Lõi: $doneCount / $total...")
                 }
                 if (bmp == null) return@submit null
-                val (g8, g16, rgb16) = extractFeatures(bmp, compositeDarkBg = true)
+                val (g8, g16, rgb16) = extractFeatures(bmp, isTemplate = true)
                 bmp.recycle()
                 val live = liveTiers[norm(name)]
+                val resolvedTier = apiTiers[api] ?: live?.first ?: "?"
                 AugmentTemplate(
                     apiName = api,
                     name = name,
-                    tier = live?.first ?: "A",
+                    tier = resolvedTier,
                     avgPlace = live?.second ?: 4.30,
                     gray8 = g8,
                     gray16 = g16,
@@ -231,17 +276,18 @@ object AugmentCatalog {
         return arr
     }
 
-    // Crop inner 64%, composite on TFT dark bg if template, extract 8x8 gray + 16x16 gray + 16x16 RGB
-    fun extractFeatures(bmp: Bitmap, compositeDarkBg: Boolean = false): Triple<FloatArray, FloatArray, FloatArray> {
+    // Templates crop inner 78% (removing PNG transparent margin) on dark TFT bg; screen patches use full box
+    fun extractFeatures(bmp: Bitmap, isTemplate: Boolean): Triple<FloatArray, FloatArray, FloatArray> {
         val w = bmp.width
         val h = bmp.height
-        val cropW = (w * 0.64f).toInt().coerceAtLeast(8)
-        val cropH = (h * 0.64f).toInt().coerceAtLeast(8)
+        val cropRatio = if (isTemplate) 0.78f else 0.88f
+        val cropW = (w * cropRatio).toInt().coerceAtLeast(8)
+        val cropH = (h * cropRatio).toInt().coerceAtLeast(8)
         val x0 = ((w - cropW) / 2).coerceAtLeast(0)
         val y0 = ((h - cropH) / 2).coerceAtLeast(0)
         val cropped = Bitmap.createBitmap(bmp, x0, y0, cropW, cropH)
 
-        val prepared = if (compositeDarkBg) {
+        val prepared = if (isTemplate) {
             Bitmap.createBitmap(cropW, cropH, Bitmap.Config.ARGB_8888).also { bg ->
                 val c = Canvas(bg)
                 c.drawColor(Color.rgb(18, 14, 40))
@@ -304,7 +350,7 @@ object AugmentCatalog {
             0 to -step,
             0 to step
         )
-        val scales = floatArrayOf(0.84f, 0.96f, 1.08f, 1.20f)
+        val scales = floatArrayOf(0.74f, 0.86f, 0.98f, 1.12f)
 
         var bestTemplate: AugmentTemplate? = null
         var bestScore = -1f
@@ -316,16 +362,15 @@ object AugmentCatalog {
                 val left = (cx + dx - box / 2).coerceIn(0, full.width - box)
                 val top = (cy + dy - box / 2).coerceIn(0, full.height - box)
                 val crop = Bitmap.createBitmap(full, left, top, box, box)
-                val (g8, g16, rgb16) = extractFeatures(crop, compositeDarkBg = false)
+                val (g8, g16, rgb16) = extractFeatures(crop, isTemplate = false)
                 crop.recycle()
 
-                // Coarse filter by 8x8 gray shape -> keep top 10 for 16x16 fine check
-                val topIdx = IntArray(10) { -1 }
-                val topVal = FloatArray(10) { -2f }
+                val topIdx = IntArray(12) { -1 }
+                val topVal = FloatArray(12) { -2f }
                 for (idx in list.indices) {
                     val s = dot(g8, list[idx].gray8)
-                    if (s > topVal[9]) {
-                        var pos = 9
+                    if (s > topVal[11]) {
+                        var pos = 11
                         while (pos > 0 && s > topVal[pos - 1]) {
                             topVal[pos] = topVal[pos - 1]
                             topIdx[pos] = topIdx[pos - 1]
@@ -336,11 +381,11 @@ object AugmentCatalog {
                     }
                 }
 
-                for (k in 0 until 10) {
+                for (k in 0 until 12) {
                     val idx = topIdx[k]
                     if (idx < 0) break
                     val t = list[idx]
-                    val fineScore = 0.72f * dot(g16, t.gray16) + 0.28f * dot(rgb16, t.rgb16)
+                    val fineScore = 0.75f * dot(g16, t.gray16) + 0.25f * dot(rgb16, t.rgb16)
                     if (fineScore > bestScore) {
                         bestScore = fineScore
                         bestTemplate = t
