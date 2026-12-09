@@ -13,6 +13,7 @@ import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 import java.util.concurrent.Future
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.sqrt
 
 data class AugmentTemplate(
@@ -47,29 +48,41 @@ object AugmentCatalog {
         }
     }
 
-    fun ensureLoaded(context: Context, onReady: (Int) -> Unit) {
+    fun ensureLoaded(
+        context: Context,
+        onProgress: (done: Int, total: Int, status: String) -> Unit = { _, _, _ -> },
+        onReady: (count: Int, error: String?) -> Unit
+    ) {
         if (templates.isNotEmpty()) {
-            onReady(templates.size)
+            onReady(templates.size, null)
             return
         }
         val appCtx = context.applicationContext
         loaderPool.execute {
+            var err: String? = null
             try {
-                loadBlocking(appCtx)
-            } catch (_: Exception) {
+                loadBlocking(appCtx, onProgress)
+            } catch (e: Exception) {
+                err = e.message ?: "Lỗi mạng"
             }
-            onReady(templates.size)
+            onReady(templates.size, err)
         }
     }
 
-    private fun loadBlocking(context: Context) {
+    private fun loadBlocking(
+        context: Context,
+        onProgress: (done: Int, total: Int, status: String) -> Unit
+    ) {
         val cacheFile = File(context.cacheDir, "cdragon_augments_vi.json")
         val raw = if (cacheFile.exists() && System.currentTimeMillis() - cacheFile.lastModified() < TTL_MS) {
+            onProgress(0, 0, "Đang đọc danh sách Lõi từ bộ nhớ đệm...")
             cacheFile.readText()
         } else {
+            onProgress(0, 0, "Đang tải danh sách Lõi từ CommunityDragon...")
             val conn = (URL(CDRAGON_VI).openConnection() as HttpURLConnection).apply {
-                connectTimeout = 15000
-                readTimeout = 30000
+                connectTimeout = 20000
+                readTimeout = 60000
+                setRequestProperty("User-Agent", "MetaTFT-Coach")
             }
             val text = conn.inputStream.bufferedReader().readText()
             cacheFile.writeText(text)
@@ -103,10 +116,19 @@ object AugmentCatalog {
             score
         }.take(800)
 
-        val futures = ArrayList<Future<AugmentTemplate?>>(sorted.size)
+        val total = sorted.size
+        val completed = AtomicInteger(0)
+        onProgress(0, total, "Đang tải ảnh Lõi: 0 / $total...")
+
+        val futures = ArrayList<Future<AugmentTemplate?>>(total)
         for ((api, name, iconUrl) in sorted) {
             futures.add(iconPool.submit<AugmentTemplate?> {
-                val bmp = loadIcon(File(iconDir, "${api.hashCode()}.png"), iconUrl) ?: return@submit null
+                val bmp = loadIcon(File(iconDir, "${api.hashCode()}.png"), iconUrl)
+                val doneCount = completed.incrementAndGet()
+                if (doneCount % 40 == 0 || doneCount == total) {
+                    onProgress(doneCount, total, "Đang tải ảnh Lõi: $doneCount / $total...")
+                }
+                if (bmp == null) return@submit null
                 val feat = extractFeatures(bmp, compositeDarkBg = true)
                 bmp.recycle()
                 val live = liveTiers[norm(name)]
@@ -136,8 +158,8 @@ object AugmentCatalog {
         }
         return try {
             val conn = (URL(url).openConnection() as HttpURLConnection).apply {
-                connectTimeout = 5000
-                readTimeout = 5000
+                connectTimeout = 6000
+                readTimeout = 6000
             }
             if (conn.responseCode in 200..299) {
                 val bytes = conn.inputStream.readBytes()

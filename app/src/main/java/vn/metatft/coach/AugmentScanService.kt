@@ -104,7 +104,7 @@ class AugmentScanService : Service() {
             }
         }
 
-        val initialNotif = buildNotification("Đang khởi tạo & tải dữ liệu ảnh Lõi...")
+        val initialNotif = buildNotification("Đang khởi tạo & chuẩn bị tải dữ liệu Lõi...", showProgress = true)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             startForeground(NOTIF_ID, initialNotif, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION)
         } else {
@@ -141,12 +141,17 @@ class AugmentScanService : Service() {
         workerThread?.quitSafely()
     }
 
-    private fun updateNotification(bodyText: String) {
+    private fun updateNotification(bodyText: String, done: Int = 0, total: Int = 0, showProgress: Boolean = false) {
         val mgr = getSystemService(NotificationManager::class.java)
-        mgr.notify(NOTIF_ID, buildNotification(bodyText))
+        mgr.notify(NOTIF_ID, buildNotification(bodyText, done, total, showProgress))
     }
 
-    private fun buildNotification(bodyText: String): Notification {
+    private fun buildNotification(
+        bodyText: String,
+        done: Int = 0,
+        total: Int = 0,
+        showProgress: Boolean = false
+    ): Notification {
         val mgr = getSystemService(NotificationManager::class.java)
         val ch = NotificationChannel(
             CHANNEL_ID,
@@ -200,7 +205,7 @@ class AugmentScanService : Service() {
             stopIntent
         ).build()
 
-        return Notification.Builder(this, CHANNEL_ID)
+        val builder = Notification.Builder(this, CHANNEL_ID)
             .setContentTitle("Đang nhận diện lõi — Meta TFT by Nth_573")
             .setContentText(bodyText)
             .setStyle(Notification.BigTextStyle().bigText(bodyText))
@@ -211,7 +216,11 @@ class AugmentScanService : Service() {
             .addAction(calAction)
             .addAction(testAction)
             .addAction(stopAction)
-            .build()
+
+        if (showProgress) {
+            builder.setProgress(total, done, total <= 0)
+        }
+        return builder.build()
     }
 
     private fun startProjection(resultCode: Int, data: Intent) {
@@ -231,13 +240,30 @@ class AugmentScanService : Service() {
                 scheduleTick()
             }
 
-            Toast.makeText(this, "Đang tải dữ liệu ảnh Lõi...", Toast.LENGTH_SHORT).show()
-            AugmentCatalog.ensureLoaded(this) { count ->
-                main.post {
-                    updateNotification("Sẵn sàng quét ($count mẫu lõi). Vào màn chọn lõi TFT để xem hạng S/A/B/C.")
-                    Toast.makeText(this, "Sẵn sàng quét Lõi ($count mẫu)!", Toast.LENGTH_SHORT).show()
+            Toast.makeText(this, "Đang tải dữ liệu Lõi trong nền (xem tiến trình ở thanh thông báo)...", Toast.LENGTH_LONG).show()
+            AugmentCatalog.ensureLoaded(
+                context = this,
+                onProgress = { done, total, status ->
+                    main.post {
+                        updateNotification(status, done = done, total = total, showProgress = true)
+                    }
+                },
+                onReady = { count, error ->
+                    main.post {
+                        if (count > 0) {
+                            updateNotification(
+                                "Sẵn sàng quét ($count mẫu lõi). Vào màn chọn lõi TFT để xem hạng S/A/B/C.",
+                                showProgress = false
+                            )
+                            Toast.makeText(this, "Sẵn sàng quét Lõi ($count mẫu)!", Toast.LENGTH_SHORT).show()
+                        } else {
+                            val msg = "Không tải được mẫu Lõi (${error ?: "0 mẫu"}). Kiểm tra mạng rồi bật lại Quét Lõi."
+                            updateNotification(msg, showProgress = false)
+                            Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
+                        }
+                    }
                 }
-            }
+            )
         } catch (e: Exception) {
             Toast.makeText(this, "Lỗi khởi tạo quét màn hình: ${e.message}", Toast.LENGTH_LONG).show()
             stopSelf()
@@ -251,7 +277,6 @@ class AugmentScanService : Service() {
         return Pair(p.x, p.y)
     }
 
-    // Aspect-ratio key so full-screen calibration (e.g. 2400x1080) and half-res capture (1200x540) share the same key
     private fun layoutKey(width: Int, height: Int): String {
         val maxSide = maxOf(width, height).toFloat()
         val minSide = minOf(width, height).toFloat().coerceAtLeast(1f)
@@ -348,7 +373,7 @@ class AugmentScanService : Service() {
         if (AugmentCatalog.templates.isEmpty()) {
             if (doTest) {
                 testScanRequested = false
-                main.post { Toast.makeText(this, "Chưa tải xong mẫu ảnh Lõi (0 mẫu)", Toast.LENGTH_LONG).show() }
+                main.post { Toast.makeText(this, "Đang tải mẫu ảnh Lõi, vui lòng đợi thêm vài giây...", Toast.LENGTH_LONG).show() }
             }
             return
         }
