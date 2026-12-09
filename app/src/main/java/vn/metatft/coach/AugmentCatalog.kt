@@ -27,7 +27,7 @@ object AugmentCatalog {
     private const val CDRAGON_VI = "https://raw.communitydragon.org/latest/cdragon/tft/vi_vn.json"
     private const val TTL_MS = 24 * 60 * 60 * 1000L
     private val loaderPool = Executors.newSingleThreadExecutor()
-    private val iconPool = Executors.newFixedThreadPool(6)
+    private val iconPool = Executors.newFixedThreadPool(8)
 
     @Volatile
     var templates: List<AugmentTemplate> = emptyList()
@@ -78,7 +78,7 @@ object AugmentCatalog {
 
         val root = JSONObject(raw)
         val arr = root.optJSONArray("augments") ?: return
-        val iconDir = File(context.cacheDir, "aug_icons_v2").apply { mkdirs() }
+        val iconDir = File(context.cacheDir, "aug_icons_v3").apply { mkdirs() }
 
         val candidates = ArrayList<Triple<String, String, String>>()
         val oldSetRegex = Regex("^TFT([1-9]|1[0-5])_")
@@ -94,8 +94,18 @@ object AugmentCatalog {
             candidates.add(Triple(api, name, iconUrl))
         }
 
-        val futures = ArrayList<Future<AugmentTemplate?>>(candidates.size)
-        for ((api, name, iconUrl) in candidates.takeLast(320)) {
+        // Prioritize newest sets & live-tiered augments first, cap at 550
+        val sorted = candidates.sortedByDescending { (api, name, _) ->
+            var score = 0
+            if (liveTiers.containsKey(norm(name))) score += 1000
+            if (api.startsWith("TFT19_") || api.startsWith("TFT18_") || api.startsWith("DA_")) score += 500
+            else if (api.startsWith("TFT17_") || api.startsWith("TFT16_")) score += 200
+            else if (api.startsWith("TFT_Augment_")) score += 100
+            score
+        }.take(550)
+
+        val futures = ArrayList<Future<AugmentTemplate?>>(sorted.size)
+        for ((api, name, iconUrl) in sorted) {
             futures.add(iconPool.submit<AugmentTemplate?> {
                 val bmp = loadIcon(File(iconDir, "${api.hashCode()}.png"), iconUrl) ?: return@submit null
                 val feat = extractFeatures(bmp, compositeDarkBg = true)
@@ -141,12 +151,12 @@ object AugmentCatalog {
         }
     }
 
-    // Crop inner 68% to avoid border frame, composite on TFT dark bg if template, then ZNCC 10x10 RGB
+    // Crop inner 64% to avoid glowing border frame, composite on TFT dark bg if template, then ZNCC 10x10 RGB
     fun extractFeatures(bmp: Bitmap, compositeDarkBg: Boolean = false): FloatArray {
         val w = bmp.width
         val h = bmp.height
-        val cropW = (w * 0.68f).toInt().coerceAtLeast(8)
-        val cropH = (h * 0.68f).toInt().coerceAtLeast(8)
+        val cropW = (w * 0.64f).toInt().coerceAtLeast(8)
+        val cropH = (h * 0.64f).toInt().coerceAtLeast(8)
         val x0 = ((w - cropW) / 2).coerceAtLeast(0)
         val y0 = ((h - cropH) / 2).coerceAtLeast(0)
         val cropped = Bitmap.createBitmap(bmp, x0, y0, cropW, cropH)
@@ -207,7 +217,44 @@ object AugmentCatalog {
                 best = t
             }
         }
-        return if (best != null && bestScore >= 0.48f) Pair(best, bestScore) else null
+        return if (best != null) Pair(best, bestScore) else null
+    }
+
+    // Multi-offset & multi-scale search around (cx, cy) for robustness across cutouts/resolutions
+    fun matchRegion(full: Bitmap, cx: Int, cy: Int, baseBox: Int): Pair<AugmentTemplate, Float>? {
+        if (templates.isEmpty()) return null
+        val step = (baseBox * 0.12f).toInt().coerceAtLeast(4)
+        val offsets = arrayOf(
+            0 to 0,
+            -step to 0,
+            step to 0,
+            0 to -step,
+            0 to step
+        )
+        val scales = floatArrayOf(0.88f, 1.0f, 1.14f)
+
+        var bestTemplate: AugmentTemplate? = null
+        var bestScore = -1f
+
+        for (scale in scales) {
+            val box = (baseBox * scale).toInt().coerceAtLeast(24)
+            if (box >= full.width || box >= full.height) continue
+            for ((dx, dy) in offsets) {
+                val left = (cx + dx - box / 2).coerceIn(0, full.width - box)
+                val top = (cy + dy - box / 2).coerceIn(0, full.height - box)
+                val crop = Bitmap.createBitmap(full, left, top, box, box)
+                val res = match(crop)
+                crop.recycle()
+                if (res != null && res.second > bestScore) {
+                    bestScore = res.second
+                    bestTemplate = res.first
+                }
+            }
+        }
+
+        return if (bestTemplate != null && bestScore >= 0.44f) {
+            Pair(bestTemplate, bestScore)
+        } else null
     }
 
     private fun norm(s: String): String =

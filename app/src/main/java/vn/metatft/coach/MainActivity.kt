@@ -1,12 +1,15 @@
 package vn.metatft.coach
 
+import android.Manifest
 import android.app.Activity
 import android.app.AlertDialog
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.graphics.Color
 import android.graphics.Typeface
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
 import android.util.TypedValue
@@ -26,6 +29,8 @@ class MainActivity : Activity() {
         private const val KEY_PLAYER_URL = "player_url"
         private const val KEY_RIOT_ID = "riot_id"
         private const val KEY_REGION = "region"
+        private const val REQ_NOTIF_ON_START = 5701
+        private const val REQ_NOTIF_FOR_SCAN = 5702
     }
 
     private lateinit var webView: WebView
@@ -167,6 +172,39 @@ class MainActivity : Activity() {
 
         setContentView(root)
         openTab("COMPS", "https://www.metatft.com/comps")
+        requestNotificationIfNeeded(REQ_NOTIF_ON_START)
+    }
+
+    private fun hasNotificationPermission(): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return true
+        return checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
+    }
+
+    private fun requestNotificationIfNeeded(reqCode: Int): Boolean {
+        if (hasNotificationPermission()) return true
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), reqCode)
+        }
+        return false
+    }
+
+    override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode == REQ_NOTIF_FOR_SCAN) {
+            if (hasNotificationPermission()) {
+                startActivity(Intent(this, AugmentPermissionActivity::class.java))
+            } else {
+                Toast.makeText(
+                    this,
+                    "Hãy bật quyền Thông báo để thấy thanh trạng thái Quét Lõi",
+                    Toast.LENGTH_LONG
+                ).show()
+                val intent = Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).apply {
+                    putExtra(Settings.EXTRA_APP_PACKAGE, packageName)
+                }
+                startActivity(intent)
+            }
+        }
     }
 
     private fun openTab(key: String, url: String) {
@@ -252,6 +290,9 @@ class MainActivity : Activity() {
             )
             return
         }
+        if (!requestNotificationIfNeeded(REQ_NOTIF_FOR_SCAN)) {
+            return
+        }
         startActivity(Intent(this, AugmentPermissionActivity::class.java))
     }
 
@@ -266,6 +307,7 @@ class MainActivity : Activity() {
             )
             return
         }
+        requestNotificationIfNeeded(REQ_NOTIF_ON_START)
         startForegroundService(Intent(this, BubbleService::class.java))
         Toast.makeText(this, "Đã bật bong bóng MetaTFT", Toast.LENGTH_SHORT).show()
     }
