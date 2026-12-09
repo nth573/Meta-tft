@@ -94,7 +94,6 @@ object AugmentCatalog {
             candidates.add(Triple(api, name, iconUrl))
         }
 
-        // Prioritize newest sets & live-tiered augments first, cap at 550
         val sorted = candidates.sortedByDescending { (api, name, _) ->
             var score = 0
             if (liveTiers.containsKey(norm(name))) score += 1000
@@ -102,7 +101,7 @@ object AugmentCatalog {
             else if (api.startsWith("TFT17_") || api.startsWith("TFT16_")) score += 200
             else if (api.startsWith("TFT_Augment_")) score += 100
             score
-        }.take(550)
+        }.take(800)
 
         val futures = ArrayList<Future<AugmentTemplate?>>(sorted.size)
         for ((api, name, iconUrl) in sorted) {
@@ -151,7 +150,6 @@ object AugmentCatalog {
         }
     }
 
-    // Crop inner 64% to avoid glowing border frame, composite on TFT dark bg if template, then ZNCC 10x10 RGB
     fun extractFeatures(bmp: Bitmap, compositeDarkBg: Boolean = false): FloatArray {
         val w = bmp.width
         val h = bmp.height
@@ -220,8 +218,7 @@ object AugmentCatalog {
         return if (best != null) Pair(best, bestScore) else null
     }
 
-    // Multi-offset & multi-scale search around (cx, cy) for robustness across cutouts/resolutions
-    fun matchRegion(full: Bitmap, cx: Int, cy: Int, baseBox: Int): Pair<AugmentTemplate, Float>? {
+    fun matchRegionBest(full: Bitmap, cx: Int, cy: Int, baseBox: Int): Pair<AugmentTemplate, Float>? {
         if (templates.isEmpty()) return null
         val step = (baseBox * 0.12f).toInt().coerceAtLeast(4)
         val offsets = arrayOf(
@@ -251,10 +248,12 @@ object AugmentCatalog {
                 }
             }
         }
+        return if (bestTemplate != null) Pair(bestTemplate, bestScore) else null
+    }
 
-        return if (bestTemplate != null && bestScore >= 0.44f) {
-            Pair(bestTemplate, bestScore)
-        } else null
+    fun matchRegion(full: Bitmap, cx: Int, cy: Int, baseBox: Int): Pair<AugmentTemplate, Float>? {
+        val best = matchRegionBest(full, cx, cy, baseBox) ?: return null
+        return if (best.second >= 0.38f) best else null
     }
 
     private fun norm(s: String): String =

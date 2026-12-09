@@ -34,6 +34,7 @@ import android.view.WindowManager
 import android.widget.LinearLayout
 import android.widget.TextView
 import android.widget.Toast
+import kotlin.math.roundToInt
 
 class AugmentScanService : Service() {
     companion object {
@@ -43,6 +44,7 @@ class AugmentScanService : Service() {
         private const val NOTIF_ID = 1002
         private const val ACTION_STOP = "vn.metatft.coach.STOP_SCAN"
         private const val ACTION_CALIBRATE = "vn.metatft.coach.CALIBRATE_SCAN"
+        private const val ACTION_TEST_SCAN = "vn.metatft.coach.TEST_SCAN"
         private const val CAL_PREF = "metatft_augment_cal"
 
         private const val DEFAULT_SLOT_Y = 0.339f
@@ -73,6 +75,7 @@ class AugmentScanService : Service() {
     private var calBoxPx = 0
 
     @Volatile private var running = false
+    @Volatile private var testScanRequested = false
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -92,6 +95,11 @@ class AugmentScanService : Service() {
             ACTION_CALIBRATE -> {
                 main.postDelayed({ showCalibrationOverlay() }, 1200L)
                 Toast.makeText(this, "Kéo 3 khung vàng vào đúng 3 ảnh Lõi rồi bấm Lưu", Toast.LENGTH_LONG).show()
+                return START_NOT_STICKY
+            }
+            ACTION_TEST_SCAN -> {
+                testScanRequested = true
+                Toast.makeText(this, "Đóng thanh thông báo để xem kết quả quét thử...", Toast.LENGTH_SHORT).show()
                 return START_NOT_STICKY
             }
         }
@@ -163,6 +171,12 @@ class AugmentScanService : Service() {
             Intent(this, AugmentScanService::class.java).setAction(ACTION_CALIBRATE),
             PendingIntent.FLAG_IMMUTABLE
         )
+        val testIntent = PendingIntent.getService(
+            this,
+            3,
+            Intent(this, AugmentScanService::class.java).setAction(ACTION_TEST_SCAN),
+            PendingIntent.FLAG_IMMUTABLE
+        )
         val stopIntent = PendingIntent.getService(
             this,
             0,
@@ -174,6 +188,11 @@ class AugmentScanService : Service() {
             android.R.drawable.ic_menu_view,
             "Hiệu chỉnh",
             calIntent
+        ).build()
+        val testAction = Notification.Action.Builder(
+            android.R.drawable.ic_menu_search,
+            "Quét thử",
+            testIntent
         ).build()
         val stopAction = Notification.Action.Builder(
             android.R.drawable.ic_menu_close_clear_cancel,
@@ -190,6 +209,7 @@ class AugmentScanService : Service() {
             .setOnlyAlertOnce(true)
             .setContentIntent(openApp)
             .addAction(calAction)
+            .addAction(testAction)
             .addAction(stopAction)
             .build()
     }
@@ -231,6 +251,13 @@ class AugmentScanService : Service() {
         return Pair(p.x, p.y)
     }
 
+    // Aspect-ratio key so full-screen calibration (e.g. 2400x1080) and half-res capture (1200x540) share the same key
+    private fun layoutKey(width: Int, height: Int): String {
+        val maxSide = maxOf(width, height).toFloat()
+        val minSide = minOf(width, height).toFloat().coerceAtLeast(1f)
+        return "ratio_${((maxSide * 20f) / minSide).roundToInt()}"
+    }
+
     private fun defaultLayout(width: Int, height: Int): ScanLayout {
         val h = height.toFloat()
         val w = width.toFloat().coerceAtLeast(1f)
@@ -245,8 +272,7 @@ class AugmentScanService : Service() {
 
     private fun loadLayout(width: Int, height: Int): ScanLayout {
         val prefs = getSharedPreferences(CAL_PREF, Context.MODE_PRIVATE)
-        val key = "${minOf(width, height)}x${maxOf(width, height)}"
-        val saved = prefs.getString(key, null) ?: return defaultLayout(width, height)
+        val saved = prefs.getString(layoutKey(width, height), null) ?: return defaultLayout(width, height)
         return try {
             val parts = saved.split(",")
             if (parts.size != 7) return defaultLayout(width, height)
@@ -261,7 +287,6 @@ class AugmentScanService : Service() {
     }
 
     private fun saveLayout(width: Int, height: Int, layout: ScanLayout) {
-        val key = "${minOf(width, height)}x${maxOf(width, height)}"
         val value = listOf(
             layout.slotsX[0], layout.slotsX[1], layout.slotsX[2],
             layout.slotsY[0], layout.slotsY[1], layout.slotsY[2],
@@ -269,7 +294,7 @@ class AugmentScanService : Service() {
         ).joinToString(",")
         getSharedPreferences(CAL_PREF, Context.MODE_PRIVATE)
             .edit()
-            .putString(key, value)
+            .putString(layoutKey(width, height), value)
             .apply()
     }
 
@@ -281,21 +306,28 @@ class AugmentScanService : Service() {
 
         capW = targetW
         capH = targetH
-        imageReader?.close()
-        virtualDisplay?.release()
-
         val dpi = resources.displayMetrics.densityDpi
-        imageReader = ImageReader.newInstance(capW, capH, PixelFormat.RGBA_8888, 2)
-        virtualDisplay = projection?.createVirtualDisplay(
-            "metatft-augment-scan",
-            capW,
-            capH,
-            dpi,
-            DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
-            imageReader!!.surface,
-            null,
-            worker
-        )
+        val newReader = ImageReader.newInstance(capW, capH, PixelFormat.RGBA_8888, 2)
+        val oldReader = imageReader
+        imageReader = newReader
+
+        val vd = virtualDisplay
+        if (vd == null) {
+            virtualDisplay = projection?.createVirtualDisplay(
+                "metatft-augment-scan",
+                capW,
+                capH,
+                dpi,
+                DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
+                newReader.surface,
+                null,
+                worker
+            )
+        } else {
+            vd.resize(capW, capH, dpi)
+            vd.setSurface(newReader.surface)
+        }
+        oldReader?.close()
     }
 
     private fun scheduleTick() {
@@ -311,9 +343,25 @@ class AugmentScanService : Service() {
     }
 
     private fun scanFrame() {
-        if (calBar != null || AugmentCatalog.templates.isEmpty()) return
+        if (calBar != null) return
+        val doTest = testScanRequested
+        if (AugmentCatalog.templates.isEmpty()) {
+            if (doTest) {
+                testScanRequested = false
+                main.post { Toast.makeText(this, "Chưa tải xong mẫu ảnh Lõi (0 mẫu)", Toast.LENGTH_LONG).show() }
+            }
+            return
+        }
         val reader = imageReader ?: return
-        val image = reader.acquireLatestImage() ?: return
+        val image = reader.acquireLatestImage()
+        if (image == null) {
+            if (doTest) {
+                testScanRequested = false
+                main.post { Toast.makeText(this, "Không lấy được khung hình (${capW}x${capH})", Toast.LENGTH_LONG).show() }
+            }
+            return
+        }
+
         try {
             val plane = image.planes[0]
             val buffer = plane.buffer
@@ -331,16 +379,28 @@ class AugmentScanService : Service() {
                 val layout = loadLayout(image.width, image.height)
                 val boxSize = (image.height * layout.boxRatio).toInt().coerceAtLeast(24)
                 val matches = arrayOfNulls<AugmentTemplate>(3)
+                val debugInfo = ArrayList<String>(3)
                 var hitCount = 0
 
                 for (i in 0 until 3) {
                     val cx = (image.width * layout.slotsX[i]).toInt()
                     val cy = (image.height * layout.slotsY[i]).toInt()
-                    val m = AugmentCatalog.matchRegion(full, cx, cy, boxSize)
-                    if (m != null) {
-                        matches[i] = m.first
-                        hitCount++
+                    val best = AugmentCatalog.matchRegionBest(full, cx, cy, boxSize)
+                    if (best != null) {
+                        debugInfo.add("${i + 1}:${best.first.name.take(8)}(${String.format("%.2f", best.second)})")
+                        if (best.second >= 0.38f) {
+                            matches[i] = best.first
+                            hitCount++
+                        }
+                    } else {
+                        debugInfo.add("${i + 1}:none")
                     }
+                }
+
+                if (doTest) {
+                    testScanRequested = false
+                    val msg = "Ảnh ${image.width}x${image.height} | Mẫu ${AugmentCatalog.templates.size}\n${debugInfo.joinToString(" | ")}"
+                    main.post { Toast.makeText(this, msg, Toast.LENGTH_LONG).show() }
                 }
 
                 main.post {
@@ -351,6 +411,12 @@ class AugmentScanService : Service() {
                     }
                 }
             } else {
+                if (doTest) {
+                    testScanRequested = false
+                    main.post {
+                        Toast.makeText(this, "Màn hình đang dọc (${image.width}x${image.height}), hãy xoay ngang vào game", Toast.LENGTH_LONG).show()
+                    }
+                }
                 main.post { clearBadges() }
             }
             full.recycle()
@@ -466,7 +532,6 @@ class AugmentScanService : Service() {
             calParams[i] = params
         }
 
-        // Bottom control bar for resize / reset / save / cancel
         val bar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
