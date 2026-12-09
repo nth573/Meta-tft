@@ -50,16 +50,21 @@ class AugmentScanService : Service() {
         private const val ACTION_STOP = "vn.metatft.coach.STOP_SCAN"
         private const val ACTION_CALIBRATE = "vn.metatft.coach.CALIBRATE_SCAN"
         private const val ACTION_TEST_SCAN = "vn.metatft.coach.TEST_SCAN"
-        private const val CAL_PREF = "metatft_augment_cal"
+        private const val CAL_PREF = "metatft_augment_cal_text"
 
-        private const val DEFAULT_SLOT_Y = 0.339f
-        private const val DEFAULT_BOX_RATIO = 0.143f
+        // Default position of the augment NAME text (below the icon)
+        private const val DEFAULT_TEXT_Y = 0.485f
+        private const val DEFAULT_BOX_W_RATIO = 0.28f
+        private const val DEFAULT_BOX_H_RATIO = 0.095f
+        private const val SCAN_INTERVAL_MS = 500L
+        private const val HIDE_AFTER_MISSES = 5
     }
 
     private data class ScanLayout(
         val slotsX: FloatArray,
         val slotsY: FloatArray,
-        val boxRatio: Float
+        val boxWRatio: Float,
+        val boxHRatio: Float
     )
 
     private lateinit var wm: WindowManager
@@ -78,10 +83,15 @@ class AugmentScanService : Service() {
     private var capH = 0
 
     private val badges = arrayOfNulls<TextView>(3)
+    private val currentMatches = arrayOfNulls<AugmentEntry>(3)
+    private var badgesVisible = false
+    private var missCount = 0
+
     private val calBoxes = arrayOfNulls<TextView>(3)
     private val calParams = arrayOfNulls<WindowManager.LayoutParams>(3)
     private var calBar: View? = null
-    private var calBoxPx = 0
+    private var calBoxW = 0
+    private var calBoxH = 0
 
     @Volatile private var running = false
     @Volatile private var testScanRequested = false
@@ -103,7 +113,7 @@ class AugmentScanService : Service() {
             }
             ACTION_CALIBRATE -> {
                 main.postDelayed({ showCalibrationOverlay() }, 1200L)
-                Toast.makeText(this, "Kéo 3 khung vàng vào đúng 3 ảnh Lõi rồi bấm Lưu", Toast.LENGTH_LONG).show()
+                Toast.makeText(this, "Kéo 3 khung chữ vào đúng dòng Tên Lõi rồi bấm Lưu", Toast.LENGTH_LONG).show()
                 return START_NOT_STICKY
             }
             ACTION_TEST_SCAN -> {
@@ -170,7 +180,7 @@ class AugmentScanService : Service() {
         ).apply {
             setSound(null, null)
             enableVibration(false)
-            description = "Đọc tên Lõi trong trận và đối chiếu hạng S/A/B/C từ MetaTFT"
+            description = "Đọc tên Lõi liên tục mỗi 0.5s và đối chiếu hạng S/A/B/C từ MetaTFT"
         }
         mgr.createNotificationChannel(ch)
 
@@ -216,7 +226,7 @@ class AugmentScanService : Service() {
         ).build()
 
         val builder = Notification.Builder(this, CHANNEL_ID)
-            .setContentTitle("Đang đọc tên Lõi — Meta TFT by Nth_573")
+            .setContentTitle("Đang đọc tên Lõi (0.5s) — Meta TFT by Nth_573")
             .setContentText(bodyText)
             .setStyle(Notification.BigTextStyle().bigText(bodyText))
             .setSmallIcon(R.drawable.ic_launcher_foreground)
@@ -261,10 +271,10 @@ class AugmentScanService : Service() {
                     main.post {
                         if (count > 0) {
                             updateNotification(
-                                "Sẵn sàng ($count Lõi MetaTFT). Vào màn chọn lõi để tự động đọc tên & hiện hạng S/A/B/C.",
+                                "Sẵn sàng ($count Lõi MetaTFT). Tự động đọc tên Lõi mỗi 0.5s.",
                                 showProgress = false
                             )
-                            Toast.makeText(this, "Sẵn sàng quét tên Lõi ($count Lõi)!", Toast.LENGTH_SHORT).show()
+                            Toast.makeText(this, "Sẵn sàng đọc tên Lõi ($count Lõi)!", Toast.LENGTH_SHORT).show()
                         } else {
                             val msg = "Không tải được dữ liệu Lõi (${error ?: "0 mẫu"}). Kiểm tra mạng rồi bật lại Quét Lõi."
                             updateNotification(msg, showProgress = false)
@@ -299,8 +309,9 @@ class AugmentScanService : Service() {
         val centerX = (((h * 0.126f) / w) + 0.5f).coerceAtMost(0.6f)
         return ScanLayout(
             slotsX = floatArrayOf(centerX - spacing, centerX, centerX + spacing),
-            slotsY = floatArrayOf(DEFAULT_SLOT_Y, DEFAULT_SLOT_Y, DEFAULT_SLOT_Y),
-            boxRatio = DEFAULT_BOX_RATIO
+            slotsY = floatArrayOf(DEFAULT_TEXT_Y, DEFAULT_TEXT_Y, DEFAULT_TEXT_Y),
+            boxWRatio = DEFAULT_BOX_W_RATIO,
+            boxHRatio = DEFAULT_BOX_H_RATIO
         )
     }
 
@@ -309,11 +320,12 @@ class AugmentScanService : Service() {
         val saved = prefs.getString(layoutKey(width, height), null) ?: return defaultLayout(width, height)
         return try {
             val parts = saved.split(",")
-            if (parts.size != 7) return defaultLayout(width, height)
+            if (parts.size != 8) return defaultLayout(width, height)
             ScanLayout(
                 slotsX = floatArrayOf(parts[0].toFloat(), parts[1].toFloat(), parts[2].toFloat()),
                 slotsY = floatArrayOf(parts[3].toFloat(), parts[4].toFloat(), parts[5].toFloat()),
-                boxRatio = parts[6].toFloat().coerceIn(0.06f, 0.35f)
+                boxWRatio = parts[6].toFloat().coerceIn(0.12f, 0.50f),
+                boxHRatio = parts[7].toFloat().coerceIn(0.05f, 0.25f)
             )
         } catch (_: Exception) {
             defaultLayout(width, height)
@@ -324,7 +336,7 @@ class AugmentScanService : Service() {
         val value = listOf(
             layout.slotsX[0], layout.slotsX[1], layout.slotsX[2],
             layout.slotsY[0], layout.slotsY[1], layout.slotsY[2],
-            layout.boxRatio
+            layout.boxWRatio, layout.boxHRatio
         ).joinToString(",")
         getSharedPreferences(CAL_PREF, Context.MODE_PRIVATE)
             .edit()
@@ -334,7 +346,6 @@ class AugmentScanService : Service() {
 
     private fun ensureDisplayMatchesScreen() {
         val (sw, sh) = currentScreenSize()
-        // Capture at 2/3 resolution so OCR text stays crisp and fast
         val targetW = ((sw * 2) / 3).coerceAtLeast(480)
         val targetH = ((sh * 2) / 3).coerceAtLeast(320)
         if (targetW == capW && targetH == capH && virtualDisplay != null) return
@@ -374,30 +385,53 @@ class AugmentScanService : Service() {
             } catch (_: Exception) {
             }
             scheduleTick()
-        }, 900)
+        }, SCAN_INTERVAL_MS)
     }
 
-    private fun readSlotTitle(full: Bitmap, cx: Int, cy: Int): String {
+    private fun readSlotMatch(full: Bitmap, cx: Int, cy: Int, boxW: Int, boxH: Int): Pair<String, AugmentEntry?> {
         val w = full.width
         val h = full.height
-        val titleW = (h * 0.28f).toInt().coerceIn(80, w)
-        val titleH = (h * 0.12f).toInt().coerceIn(36, h)
-        val left = (cx - titleW / 2).coerceIn(0, w - titleW)
-        val top = (cy + (h * 0.085f).toInt()).coerceIn(0, h - titleH)
+        val cropW = boxW.coerceIn(60, w)
+        val cropH = boxH.coerceIn(32, h)
+        val left = (cx - cropW / 2).coerceIn(0, w - cropW)
+        val top = (cy - cropH / 2).coerceIn(0, h - cropH)
 
-        val crop = Bitmap.createBitmap(full, left, top, titleW, titleH)
-        val scaled = Bitmap.createScaledBitmap(crop, titleW * 2, titleH * 2, true)
+        val crop = Bitmap.createBitmap(full, left, top, cropW, cropH)
+        val scaled = Bitmap.createScaledBitmap(crop, cropW * 2, cropH * 2, true)
         crop.recycle()
 
         return try {
             val result = Tasks.await(
                 recognizer.process(InputImage.fromBitmap(scaled, 0)),
-                1500,
+                1000,
                 TimeUnit.MILLISECONDS
             )
-            result.text.replace("\n", " ").trim()
+            val lines = result.textBlocks
+                .flatMap { it.lines }
+                .map { it.text.trim() }
+                .filter { it.length >= 3 }
+
+            val candidates = LinkedHashSet<String>()
+            if (lines.isNotEmpty()) {
+                candidates.add(lines[0])
+                if (lines.size >= 2) candidates.add("${lines[0]} ${lines[1]}")
+            }
+            for (l in lines) candidates.add(l)
+            val whole = result.text.replace("\n", " ").trim()
+            if (whole.isNotBlank()) candidates.add(whole)
+
+            var bestEntry: AugmentEntry? = null
+            var bestScore = 0f
+            for (c in candidates) {
+                val m = AugmentCatalog.matchByText(c)
+                if (m != null && m.second > bestScore) {
+                    bestScore = m.second
+                    bestEntry = m.first
+                }
+            }
+            Pair(lines.firstOrNull() ?: whole, bestEntry)
         } catch (_: Exception) {
-            ""
+            Pair("", null)
         } finally {
             scaled.recycle()
         }
@@ -418,7 +452,7 @@ class AugmentScanService : Service() {
         if (image == null) {
             if (doTest) {
                 testScanRequested = false
-                main.post { Toast.makeText(this, "Không lấy được khung hình (${capW}x${capH})", Toast.LENGTH_LONG).show() }
+                main.post { Toast.makeText(this, "Màn hình chưa có khung hình mới (${capW}x${capH})", Toast.LENGTH_SHORT).show() }
             }
             return
         }
@@ -438,6 +472,10 @@ class AugmentScanService : Service() {
 
             if (image.width > image.height) {
                 val layout = loadLayout(image.width, image.height)
+                val minSide = minOf(image.width, image.height).toFloat()
+                val boxW = (minSide * layout.boxWRatio).toInt()
+                val boxH = (minSide * layout.boxHRatio).toInt()
+
                 val matches = arrayOfNulls<AugmentEntry>(3)
                 val debugInfo = ArrayList<String>(3)
                 var hitCount = 0
@@ -445,12 +483,11 @@ class AugmentScanService : Service() {
                 for (i in 0 until 3) {
                     val cx = (image.width * layout.slotsX[i]).toInt()
                     val cy = (image.height * layout.slotsY[i]).toInt()
-                    val ocrText = readSlotTitle(full, cx, cy)
-                    val m = AugmentCatalog.matchByText(ocrText)
-                    if (m != null) {
-                        matches[i] = m.first
+                    val (ocrText, entry) = readSlotMatch(full, cx, cy, boxW, boxH)
+                    if (entry != null) {
+                        matches[i] = entry
                         hitCount++
-                        debugInfo.add("${i + 1}:\"$ocrText\"->${m.first.name}[${m.first.tier}]")
+                        debugInfo.add("${i + 1}:\"$ocrText\"->${entry.name}[${entry.tier}]")
                     } else {
                         debugInfo.add("${i + 1}:\"${ocrText.ifBlank { "?" }}\"")
                     }
@@ -463,10 +500,18 @@ class AugmentScanService : Service() {
                 }
 
                 main.post {
-                    if (hitCount >= 2) {
-                        showBadges(matches, layout)
+                    if (hitCount >= 2 || (badgesVisible && hitCount >= 1)) {
+                        missCount = 0
+                        for (i in 0 until 3) {
+                            if (matches[i] != null) currentMatches[i] = matches[i]
+                        }
+                        badgesVisible = true
+                        showBadges(currentMatches, layout)
                     } else {
-                        clearBadges()
+                        missCount++
+                        if (badgesVisible && missCount >= HIDE_AFTER_MISSES) {
+                            clearBadges()
+                        }
                     }
                 }
             } else {
@@ -513,7 +558,7 @@ class AugmentScanService : Service() {
                 ).apply {
                     gravity = Gravity.TOP or Gravity.START
                     x = (screenW * layout.slotsX[i]).toInt() - dp(40)
-                    y = (screenH * (layout.slotsY[i] - 0.14f)).toInt().coerceAtLeast(dp(12))
+                    y = (screenH * (layout.slotsY[i] - 0.28f)).toInt().coerceAtLeast(dp(12))
                 }
                 wm.addView(tv, params)
                 badges[i] = tv
@@ -530,7 +575,9 @@ class AugmentScanService : Service() {
         clearBadges()
         val (screenW, screenH) = currentScreenSize()
         val layout = loadLayout(screenW, screenH)
-        calBoxPx = (minOf(screenW, screenH) * layout.boxRatio).toInt().coerceAtLeast(dp(40))
+        val minSide = minOf(screenW, screenH).toFloat()
+        calBoxW = (minSide * layout.boxWRatio).toInt().coerceAtLeast(dp(80))
+        calBoxH = (minSide * layout.boxHRatio).toInt().coerceAtLeast(dp(34))
 
         val overlayType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
@@ -541,9 +588,9 @@ class AugmentScanService : Service() {
 
         for (i in 0 until 3) {
             val tv = TextView(this).apply {
-                text = "Lõi ${i + 1}"
+                text = "Chữ Lõi ${i + 1}"
                 setTextColor(Palette.gold)
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
                 typeface = Typeface.DEFAULT_BOLD
                 gravity = Gravity.CENTER
                 background = GradientDrawable().apply {
@@ -553,15 +600,15 @@ class AugmentScanService : Service() {
                 }
             }
             val params = WindowManager.LayoutParams(
-                calBoxPx,
-                calBoxPx,
+                calBoxW,
+                calBoxH,
                 overlayType,
                 WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE,
                 PixelFormat.TRANSLUCENT
             ).apply {
                 gravity = Gravity.TOP or Gravity.START
-                x = (screenW * layout.slotsX[i]).toInt() - calBoxPx / 2
-                y = (screenH * layout.slotsY[i]).toInt() - calBoxPx / 2
+                x = (screenW * layout.slotsX[i]).toInt() - calBoxW / 2
+                y = (screenH * layout.slotsY[i]).toInt() - calBoxH / 2
             }
 
             var startX = 0
@@ -578,8 +625,8 @@ class AugmentScanService : Service() {
                         true
                     }
                     MotionEvent.ACTION_MOVE -> {
-                        params.x = (startX + (event.rawX - downRawX).toInt()).coerceIn(0, screenW - calBoxPx)
-                        params.y = (startY + (event.rawY - downRawY).toInt()).coerceIn(0, screenH - calBoxPx)
+                        params.x = (startX + (event.rawX - downRawX).toInt()).coerceIn(0, screenW - calBoxW)
+                        params.y = (startY + (event.rawY - downRawY).toInt()).coerceIn(0, screenH - calBoxH)
                         wm.updateViewLayout(tv, params)
                         true
                     }
@@ -615,21 +662,22 @@ class AugmentScanService : Service() {
         }
 
         bar.addView(makeBtn("Nhỏ -", Palette.cardSoft, Palette.text) {
-            resizeCalibrationBoxes(-dp(6), screenW, screenH)
+            resizeCalibrationBoxes(-dp(12), -dp(5), screenW, screenH)
         })
         bar.addView(makeBtn("To +", Palette.cardSoft, Palette.text) {
-            resizeCalibrationBoxes(dp(6), screenW, screenH)
+            resizeCalibrationBoxes(dp(12), dp(5), screenW, screenH)
         })
         bar.addView(makeBtn("Mặc định", Palette.cardSoft, Palette.textDim) {
             val def = defaultLayout(screenW, screenH)
-            calBoxPx = (minOf(screenW, screenH) * def.boxRatio).toInt().coerceAtLeast(dp(40))
+            calBoxW = (minSide * def.boxWRatio).toInt().coerceAtLeast(dp(80))
+            calBoxH = (minSide * def.boxHRatio).toInt().coerceAtLeast(dp(34))
             for (i in 0 until 3) {
                 val p = calParams[i] ?: continue
                 val v = calBoxes[i] ?: continue
-                p.width = calBoxPx
-                p.height = calBoxPx
-                p.x = (screenW * def.slotsX[i]).toInt() - calBoxPx / 2
-                p.y = (screenH * def.slotsY[i]).toInt() - calBoxPx / 2
+                p.width = calBoxW
+                p.height = calBoxH
+                p.x = (screenW * def.slotsX[i]).toInt() - calBoxW / 2
+                p.y = (screenH * def.slotsY[i]).toInt() - calBoxH / 2
                 wm.updateViewLayout(v, p)
             }
         })
@@ -638,13 +686,14 @@ class AugmentScanService : Service() {
             val sy = FloatArray(3)
             for (i in 0 until 3) {
                 val p = calParams[i] ?: continue
-                sx[i] = ((p.x + calBoxPx / 2f) / screenW.toFloat()).coerceIn(0.05f, 0.95f)
-                sy[i] = ((p.y + calBoxPx / 2f) / screenH.toFloat()).coerceIn(0.05f, 0.95f)
+                sx[i] = ((p.x + calBoxW / 2f) / screenW.toFloat()).coerceIn(0.05f, 0.95f)
+                sy[i] = ((p.y + calBoxH / 2f) / screenH.toFloat()).coerceIn(0.05f, 0.95f)
             }
-            val ratio = (calBoxPx.toFloat() / minOf(screenW, screenH).toFloat()).coerceIn(0.06f, 0.35f)
-            saveLayout(screenW, screenH, ScanLayout(sx, sy, ratio))
+            val wRatio = (calBoxW.toFloat() / minSide).coerceIn(0.12f, 0.50f)
+            val hRatio = (calBoxH.toFloat() / minSide).coerceIn(0.05f, 0.25f)
+            saveLayout(screenW, screenH, ScanLayout(sx, sy, wRatio, hRatio))
             clearCalibrationOverlay()
-            Toast.makeText(this, "Đã lưu vị trí khung quét Lõi!", Toast.LENGTH_SHORT).show()
+            Toast.makeText(this, "Đã lưu vị trí khung chữ Lõi!", Toast.LENGTH_SHORT).show()
         })
         bar.addView(makeBtn("Hủy", Palette.cardSoft, Color.parseColor("#FF5C5C")) {
             clearCalibrationOverlay()
@@ -664,19 +713,23 @@ class AugmentScanService : Service() {
         calBar = bar
     }
 
-    private fun resizeCalibrationBoxes(delta: Int, screenW: Int, screenH: Int) {
-        val oldPx = calBoxPx
-        val newPx = (calBoxPx + delta).coerceIn(dp(36), minOf(screenW, screenH) / 2)
-        if (newPx == oldPx) return
-        calBoxPx = newPx
-        val shift = (newPx - oldPx) / 2
+    private fun resizeCalibrationBoxes(dw: Int, dh: Int, screenW: Int, screenH: Int) {
+        val oldW = calBoxW
+        val oldH = calBoxH
+        val newW = (calBoxW + dw).coerceIn(dp(70), screenW / 2)
+        val newH = (calBoxH + dh).coerceIn(dp(30), screenH / 3)
+        if (newW == oldW && newH == oldH) return
+        calBoxW = newW
+        calBoxH = newH
+        val shiftX = (newW - oldW) / 2
+        val shiftY = (newH - oldH) / 2
         for (i in 0 until 3) {
             val p = calParams[i] ?: continue
             val v = calBoxes[i] ?: continue
-            p.width = newPx
-            p.height = newPx
-            p.x = (p.x - shift).coerceIn(0, screenW - newPx)
-            p.y = (p.y - shift).coerceIn(0, screenH - newPx)
+            p.width = newW
+            p.height = newH
+            p.x = (p.x - shiftX).coerceIn(0, screenW - newW)
+            p.y = (p.y - shiftY).coerceIn(0, screenH - newH)
             wm.updateViewLayout(v, p)
         }
     }
@@ -696,7 +749,10 @@ class AugmentScanService : Service() {
     }
 
     private fun clearBadges() {
+        badgesVisible = false
+        missCount = 0
         for (i in 0 until 3) {
+            currentMatches[i] = null
             badges[i]?.let {
                 try { wm.removeView(it) } catch (_: Exception) {}
                 badges[i] = null
