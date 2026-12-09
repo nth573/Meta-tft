@@ -3,10 +3,13 @@ package vn.metatft.coach
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
+import android.app.PendingIntent
 import android.app.Service
 import android.content.Intent
+import android.content.res.Configuration
 import android.graphics.Bitmap
 import android.graphics.Color
+import android.graphics.Point
 import android.graphics.PixelFormat
 import android.graphics.Typeface
 import android.hardware.display.DisplayManager
@@ -24,6 +27,7 @@ import android.view.Gravity
 import android.view.View
 import android.view.WindowManager
 import android.widget.TextView
+import android.widget.Toast
 
 class AugmentScanService : Service() {
     companion object {
@@ -31,8 +35,9 @@ class AugmentScanService : Service() {
         const val EXTRA_DATA = "data"
         private const val CHANNEL_ID = "metatft_augment_scan"
         private const val NOTIF_ID = 1002
+        private const val ACTION_STOP = "vn.metatft.coach.STOP_SCAN"
 
-        // 3 Augment icon centers in TFT Mobile landscape (same ratios as CoachingTFT)
+        // 3 Augment icon centers in TFT Mobile landscape
         private val SLOT_X = floatArrayOf(0.347f, 0.558f, 0.767f)
         private const val SLOT_Y = 0.339f
         private const val BOX_RATIO = 0.143f
@@ -46,6 +51,8 @@ class AugmentScanService : Service() {
     private var projection: MediaProjection? = null
     private var virtualDisplay: VirtualDisplay? = null
     private var imageReader: ImageReader? = null
+    private var capW = 0
+    private var capH = 0
 
     private val badges = arrayOfNulls<TextView>(3)
     @Volatile private var running = false
@@ -60,6 +67,10 @@ class AugmentScanService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (intent?.action == ACTION_STOP) {
+            stopSelf()
+            return START_NOT_STICKY
+        }
         startForeground(NOTIF_ID, buildNotification())
         val code = intent?.getIntExtra(EXTRA_RESULT_CODE, -1) ?: -1
         @Suppress("DEPRECATION")
@@ -68,6 +79,13 @@ class AugmentScanService : Service() {
             startProjection(code, data)
         }
         return START_NOT_STICKY
+    }
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        if (running) {
+            main.post { ensureDisplayMatchesScreen() }
+        }
     }
 
     override fun onDestroy() {
@@ -84,10 +102,17 @@ class AugmentScanService : Service() {
         val mgr = getSystemService(NotificationManager::class.java)
         val ch = NotificationChannel(CHANNEL_ID, "Quét Hạng Lõi TFT", NotificationManager.IMPORTANCE_LOW)
         mgr.createNotificationChannel(ch)
+        val stopIntent = PendingIntent.getService(
+            this,
+            0,
+            Intent(this, AugmentScanService::class.java).setAction(ACTION_STOP),
+            PendingIntent.FLAG_IMMUTABLE
+        )
         return Notification.Builder(this, CHANNEL_ID)
             .setContentTitle("Meta TFT by Nth_573")
-            .setContentText("Đang quét hạng lõi S/A/B/C trong trận")
+            .setContentText("Đang quét hạng lõi trong trận (Bấm để tắt)")
             .setSmallIcon(R.drawable.ic_launcher_foreground)
+            .setContentIntent(stopIntent)
             .build()
     }
 
@@ -101,28 +126,44 @@ class AugmentScanService : Service() {
             }
         }, main)
 
-        AugmentCatalog.ensureLoaded(this) {
+        // Start VirtualDisplay immediately, load templates in parallel
+        ensureDisplayMatchesScreen()
+        running = true
+        scheduleTick()
+
+        Toast.makeText(this, "Đang tải dữ liệu ảnh Lõi...", Toast.LENGTH_SHORT).show()
+        AugmentCatalog.ensureLoaded(this) { count ->
             main.post {
-                setupVirtualDisplay()
-                running = true
-                scheduleTick()
+                Toast.makeText(this, "Sẵn sàng quét Lõi ($count mẫu)!", Toast.LENGTH_SHORT).show()
             }
         }
     }
 
-    private fun setupVirtualDisplay() {
-        val dm = resources.displayMetrics
-        val w = (dm.widthPixels / 2).coerceAtLeast(320)
-        val h = (dm.heightPixels / 2).coerceAtLeast(240)
+    private fun currentScreenSize(): Pair<Int, Int> {
+        val p = Point()
+        @Suppress("DEPRECATION")
+        wm.defaultDisplay.getRealSize(p)
+        return Pair(p.x, p.y)
+    }
+
+    private fun ensureDisplayMatchesScreen() {
+        val (sw, sh) = currentScreenSize()
+        val targetW = (sw / 2).coerceAtLeast(320)
+        val targetH = (sh / 2).coerceAtLeast(240)
+        if (targetW == capW && targetH == capH && virtualDisplay != null) return
+
+        capW = targetW
+        capH = targetH
         imageReader?.close()
         virtualDisplay?.release()
 
-        imageReader = ImageReader.newInstance(w, h, PixelFormat.RGBA_8888, 2)
+        val dpi = resources.displayMetrics.densityDpi
+        imageReader = ImageReader.newInstance(capW, capH, PixelFormat.RGBA_8888, 2)
         virtualDisplay = projection?.createVirtualDisplay(
             "metatft-augment-scan",
-            w,
-            h,
-            dm.densityDpi,
+            capW,
+            capH,
+            dpi,
             DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
             imageReader!!.surface,
             null,
@@ -134,6 +175,7 @@ class AugmentScanService : Service() {
         if (!running) return
         worker?.postDelayed({
             try {
+                main.post { ensureDisplayMatchesScreen() }
                 scanFrame()
             } catch (_: Exception) {
             }
@@ -142,6 +184,7 @@ class AugmentScanService : Service() {
     }
 
     private fun scanFrame() {
+        if (AugmentCatalog.templates.isEmpty()) return
         val reader = imageReader ?: return
         val image = reader.acquireLatestImage() ?: return
         try {
@@ -157,7 +200,6 @@ class AugmentScanService : Service() {
             )
             full.copyPixelsFromBuffer(buffer)
 
-            // Only scan when in landscape (TFT game)
             if (image.width > image.height) {
                 val boxSize = (image.height * BOX_RATIO).toInt().coerceAtLeast(24)
                 val cy = (image.height * SLOT_Y).toInt()
@@ -194,9 +236,7 @@ class AugmentScanService : Service() {
     }
 
     private fun showBadges(matches: Array<AugmentTemplate?>) {
-        val dm = resources.displayMetrics
-        val screenW = dm.widthPixels
-        val screenH = dm.heightPixels
+        val (screenW, screenH) = currentScreenSize()
 
         for (i in 0 until 3) {
             val m = matches[i]
@@ -223,8 +263,8 @@ class AugmentScanService : Service() {
                     PixelFormat.TRANSLUCENT
                 ).apply {
                     gravity = Gravity.TOP or Gravity.START
-                    x = (screenW * SLOT_X[i]).toInt() - dp(36)
-                    y = (screenH * (SLOT_Y - 0.12f)).toInt().coerceAtLeast(dp(12))
+                    x = (screenW * SLOT_X[i]).toInt() - dp(40)
+                    y = (screenH * (SLOT_Y - 0.14f)).toInt().coerceAtLeast(dp(12))
                 }
                 wm.addView(tv, params)
                 badges[i] = tv
