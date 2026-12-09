@@ -34,6 +34,11 @@ import android.view.WindowManager
 import android.widget.LinearLayout
 import android.widget.TextView
 import android.widget.Toast
+import com.google.android.gms.tasks.Tasks
+import com.google.mlkit.vision.common.InputImage
+import com.google.mlkit.vision.text.TextRecognition
+import com.google.mlkit.vision.text.latin.TextRecognizerOptions
+import java.util.concurrent.TimeUnit
 import kotlin.math.roundToInt
 
 class AugmentScanService : Service() {
@@ -61,6 +66,10 @@ class AugmentScanService : Service() {
     private val main = Handler(Looper.getMainLooper())
     private var workerThread: HandlerThread? = null
     private var worker: Handler? = null
+
+    private val recognizer by lazy {
+        TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
+    }
 
     private var projection: MediaProjection? = null
     private var virtualDisplay: VirtualDisplay? = null
@@ -99,12 +108,12 @@ class AugmentScanService : Service() {
             }
             ACTION_TEST_SCAN -> {
                 testScanRequested = true
-                Toast.makeText(this, "Đóng thanh thông báo để xem kết quả quét thử...", Toast.LENGTH_SHORT).show()
+                Toast.makeText(this, "Đóng thanh thông báo để xem kết quả đọc chữ...", Toast.LENGTH_SHORT).show()
                 return START_NOT_STICKY
             }
         }
 
-        val initialNotif = buildNotification("Đang khởi tạo & chuẩn bị tải dữ liệu Lõi...", showProgress = true)
+        val initialNotif = buildNotification("Đang tải bảng hạng MetaTFT...", showProgress = true)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             startForeground(NOTIF_ID, initialNotif, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION)
         } else {
@@ -138,6 +147,7 @@ class AugmentScanService : Service() {
         virtualDisplay?.release()
         imageReader?.close()
         projection?.stop()
+        try { recognizer.close() } catch (_: Exception) {}
         workerThread?.quitSafely()
     }
 
@@ -160,7 +170,7 @@ class AugmentScanService : Service() {
         ).apply {
             setSound(null, null)
             enableVibration(false)
-            description = "Hiển thị trạng thái nhận diện hạng Lõi S/A/B/C trong trận"
+            description = "Đọc tên Lõi trong trận và đối chiếu hạng S/A/B/C từ MetaTFT"
         }
         mgr.createNotificationChannel(ch)
 
@@ -206,7 +216,7 @@ class AugmentScanService : Service() {
         ).build()
 
         val builder = Notification.Builder(this, CHANNEL_ID)
-            .setContentTitle("Đang nhận diện lõi — Meta TFT by Nth_573")
+            .setContentTitle("Đang đọc tên Lõi — Meta TFT by Nth_573")
             .setContentText(bodyText)
             .setStyle(Notification.BigTextStyle().bigText(bodyText))
             .setSmallIcon(R.drawable.ic_launcher_foreground)
@@ -240,7 +250,6 @@ class AugmentScanService : Service() {
                 scheduleTick()
             }
 
-            Toast.makeText(this, "Đang tải dữ liệu Lõi trong nền (xem tiến trình ở thanh thông báo)...", Toast.LENGTH_LONG).show()
             AugmentCatalog.ensureLoaded(
                 context = this,
                 onProgress = { done, total, status ->
@@ -252,12 +261,12 @@ class AugmentScanService : Service() {
                     main.post {
                         if (count > 0) {
                             updateNotification(
-                                "Sẵn sàng quét ($count mẫu lõi). Vào màn chọn lõi TFT để xem hạng S/A/B/C.",
+                                "Sẵn sàng ($count Lõi MetaTFT). Vào màn chọn lõi để tự động đọc tên & hiện hạng S/A/B/C.",
                                 showProgress = false
                             )
-                            Toast.makeText(this, "Sẵn sàng quét Lõi ($count mẫu)!", Toast.LENGTH_SHORT).show()
+                            Toast.makeText(this, "Sẵn sàng quét tên Lõi ($count Lõi)!", Toast.LENGTH_SHORT).show()
                         } else {
-                            val msg = "Không tải được mẫu Lõi (${error ?: "0 mẫu"}). Kiểm tra mạng rồi bật lại Quét Lõi."
+                            val msg = "Không tải được dữ liệu Lõi (${error ?: "0 mẫu"}). Kiểm tra mạng rồi bật lại Quét Lõi."
                             updateNotification(msg, showProgress = false)
                             Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
                         }
@@ -325,8 +334,9 @@ class AugmentScanService : Service() {
 
     private fun ensureDisplayMatchesScreen() {
         val (sw, sh) = currentScreenSize()
-        val targetW = (sw / 2).coerceAtLeast(320)
-        val targetH = (sh / 2).coerceAtLeast(240)
+        // Capture at 2/3 resolution so OCR text stays crisp and fast
+        val targetW = ((sw * 2) / 3).coerceAtLeast(480)
+        val targetH = ((sh * 2) / 3).coerceAtLeast(320)
         if (targetW == capW && targetH == capH && virtualDisplay != null) return
 
         capW = targetW
@@ -367,13 +377,39 @@ class AugmentScanService : Service() {
         }, 900)
     }
 
+    private fun readSlotTitle(full: Bitmap, cx: Int, cy: Int): String {
+        val w = full.width
+        val h = full.height
+        val titleW = (h * 0.28f).toInt().coerceIn(80, w)
+        val titleH = (h * 0.12f).toInt().coerceIn(36, h)
+        val left = (cx - titleW / 2).coerceIn(0, w - titleW)
+        val top = (cy + (h * 0.085f).toInt()).coerceIn(0, h - titleH)
+
+        val crop = Bitmap.createBitmap(full, left, top, titleW, titleH)
+        val scaled = Bitmap.createScaledBitmap(crop, titleW * 2, titleH * 2, true)
+        crop.recycle()
+
+        return try {
+            val result = Tasks.await(
+                recognizer.process(InputImage.fromBitmap(scaled, 0)),
+                1500,
+                TimeUnit.MILLISECONDS
+            )
+            result.text.replace("\n", " ").trim()
+        } catch (_: Exception) {
+            ""
+        } finally {
+            scaled.recycle()
+        }
+    }
+
     private fun scanFrame() {
         if (calBar != null) return
         val doTest = testScanRequested
-        if (AugmentCatalog.templates.isEmpty()) {
+        if (AugmentCatalog.entries.isEmpty()) {
             if (doTest) {
                 testScanRequested = false
-                main.post { Toast.makeText(this, "Đang tải mẫu ảnh Lõi, vui lòng đợi thêm vài giây...", Toast.LENGTH_LONG).show() }
+                main.post { Toast.makeText(this, "Đang tải dữ liệu Lõi, vui lòng đợi vài giây...", Toast.LENGTH_LONG).show() }
             }
             return
         }
@@ -402,29 +438,27 @@ class AugmentScanService : Service() {
 
             if (image.width > image.height) {
                 val layout = loadLayout(image.width, image.height)
-                val boxSize = (image.height * layout.boxRatio).toInt().coerceAtLeast(24)
-                val matches = arrayOfNulls<AugmentTemplate>(3)
+                val matches = arrayOfNulls<AugmentEntry>(3)
                 val debugInfo = ArrayList<String>(3)
                 var hitCount = 0
 
                 for (i in 0 until 3) {
                     val cx = (image.width * layout.slotsX[i]).toInt()
                     val cy = (image.height * layout.slotsY[i]).toInt()
-                    val best = AugmentCatalog.matchRegionBest(full, cx, cy, boxSize)
-                    if (best != null) {
-                        debugInfo.add("${i + 1}:${best.first.name.take(8)}(${String.format("%.2f", best.second)})")
-                        if (best.second >= 0.38f) {
-                            matches[i] = best.first
-                            hitCount++
-                        }
+                    val ocrText = readSlotTitle(full, cx, cy)
+                    val m = AugmentCatalog.matchByText(ocrText)
+                    if (m != null) {
+                        matches[i] = m.first
+                        hitCount++
+                        debugInfo.add("${i + 1}:\"$ocrText\"->${m.first.name}[${m.first.tier}]")
                     } else {
-                        debugInfo.add("${i + 1}:none")
+                        debugInfo.add("${i + 1}:\"${ocrText.ifBlank { "?" }}\"")
                     }
                 }
 
                 if (doTest) {
                     testScanRequested = false
-                    val msg = "Ảnh ${image.width}x${image.height} | Mẫu ${AugmentCatalog.templates.size}\n${debugInfo.joinToString(" | ")}"
+                    val msg = "OCR ${image.width}x${image.height}:\n${debugInfo.joinToString("\n")}"
                     main.post { Toast.makeText(this, msg, Toast.LENGTH_LONG).show() }
                 }
 
@@ -450,7 +484,7 @@ class AugmentScanService : Service() {
         }
     }
 
-    private fun showBadges(matches: Array<AugmentTemplate?>, layout: ScanLayout) {
+    private fun showBadges(matches: Array<AugmentEntry?>, layout: ScanLayout) {
         val (screenW, screenH) = currentScreenSize()
 
         for (i in 0 until 3) {
@@ -486,7 +520,7 @@ class AugmentScanService : Service() {
             }
 
             badge.visibility = View.VISIBLE
-            badge.text = "[${m.tier}] ${m.name.take(16)}"
+            badge.text = "[${m.tier}] ${m.name.take(18)}"
             badge.background = roundedBg(tierColor(m.tier), dpF(10f), Color.WHITE, dp(1))
         }
     }
@@ -674,6 +708,7 @@ class AugmentScanService : Service() {
         "S" -> Color.parseColor("#FF5C5C")
         "A" -> Color.parseColor("#FFA940")
         "B" -> Color.parseColor("#FADB14")
-        else -> Color.parseColor("#52C41A")
+        "C" -> Color.parseColor("#52C41A")
+        else -> Color.parseColor("#94A3B8")
     }
 }
